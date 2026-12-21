@@ -2,7 +2,10 @@
 name: web-feedback
 description: >-
   Visual feedback loop for any Claude-generated website or web app. Use when the
-  user wants to leave in-browser feedback (Shift+click to comment on a spot),
+  user wants to leave in-browser feedback (Shift+click a spot, then type, speak,
+  draw on the page, screen+webcam record, or attach files) or to record a
+  continuous WALKTHROUGH (talk through the app while it records, dropping pins,
+  drawings and files along the way),
   when starting or running ANY web-based project in development, or when the user
   asks to "check feedback", "work on the feedback", "resolve feedback", or mentions
   the feedback widget/collector. Every web project should embed the dev-only
@@ -14,9 +17,50 @@ description: >-
 
 A drop-in feedback loop between a running web app and Claude.
 
-**In the browser:** the user holds **Shift** and clicks any spot on the page, types
-a comment, and submits. The widget screenshots the page, draws a numbered pin at the
-click point, and sends everything to a local collector.
+**In the browser:** the user holds **Shift** and clicks any spot on the page. A
+composer opens there. The user can type, or use any mix of:
+
+- **🎤 Speak.** The browser's speech recognition types the words into the box live
+  (Chrome/Edge/Safari; set the language with `?lang=ml-IN` etc. on the script tag).
+  The audio is kept too, as a `voice note` attachment.
+- **✏️ Draw.** A full-screen overlay with pen, arrow, box, text and 5 colours,
+  plus undo/clear. The page still scrolls. The drawing is **burned into the
+  screenshot** (`has_drawing = 1`).
+- **🎥 Record.** Loom-style: the tab (or any screen) plus mic, with a draggable
+  webcam bubble on the page, so it appears in the recording. Speech is
+  transcribed live. Recording stops itself at `maxRecordSeconds` (300).
+- **📎 Attach.** Pick files, or paste/drop them onto the composer.
+
+### Walkthroughs (⏺ on the badge)
+
+For feedback that is easier to show than to write up point by point. ⏺ opens a
+recorder tab: the app fills the tab inside a frame, and a floating bar records the
+tab + mic + a webcam bubble **continuously**, with a live transcript. The tab is
+opened by the widget on the app's own origin, so the app stays logged in, and full
+page loads inside it don't stop the recording.
+
+- **Shift+click** in the app drops a numbered purple pin at once — no popup; keep
+  talking. The widget screenshots the page in the background.
+- **✏️ Draw**, **📎 Attach** (or paste in the app / drop on the bar), **⏸ Pause**,
+  **■ Finish**. Page changes are logged by themselves.
+- Everything — each sentence, pin, drawing, file, page change — is stamped against
+  the video clock (which stops while paused), so it all lines up with the video.
+- The video uploads in 8 MB parts while recording (R2 multipart on the Worker), so
+  walkthroughs can run `maxWalkthroughSeconds` (default 1800 = 30 min).
+- After Finish, a review screen shows the video beside the timeline grouped by pin
+  (speech up to 3 s before a click counts towards that pin). Each pin's note starts
+  as what was said there; remove pins/files, edit notes, then **Send** or **Discard**.
+
+Saved as **one `walkthrough` item** (video, files, `timeline` JSON) **plus one
+ordinary feedback item per pin** (`session_id`, `t_ms`, `t_end_ms`, its screenshot,
+the files/drawings added during its part, console/network logs). Pins show on the
+page with a purple ring and play the walkthrough from their moment; the panel
+lists walkthroughs with 🎬 and opens a viewer.
+
+Text is optional when there's media. The widget screenshots the page, draws a
+numbered pin at the click point, sends the row to the collector, then uploads each
+file. Clicking a pin later shows players for the audio/video, image previews, the
+transcript, and a link to the screenshot. The issues panel marks items with 🎤 🎥 🖼 📎 ✏️.
 
 **On disk:** the collector writes a row to a **SQLite** table (`feedback`) — text,
 page URL, project, click coordinates, CSS selector of the clicked element, the
@@ -169,6 +213,10 @@ collector needs — no inline config block:
 | `project` | grouping key for the `project` column (defaults to `location.host`) |
 | `token` | shared secret, sent as `X-Feedback-Token`; required if the collector has `FEEDBACK_TOKEN` set |
 | `server` | API base URL — only needed if the API isn't where the widget was served from |
+| `lang` | speech-to-text language, BCP-47 (`en-IN`, `ml-IN`, …); defaults to the browser's |
+| `maxUploadMB` | per-file cap (default 95, the Cloudflare Worker limit) |
+| `maxRecordSeconds` | screen recordings stop themselves here (default 300) |
+| `maxWalkthroughSeconds` | walkthroughs finish themselves here (default 1800) |
 
 The collector base URL is otherwise **derived from the widget's own `src`**, so
 pointing an app at a different collector is a one-line change. The inline form
@@ -213,7 +261,7 @@ collector listens on `http://localhost:4765`, serves the widget at
 
 Env vars the collector understands: `PORT`, `HOST` (bind address — `127.0.0.1` to
 keep it off the network), `FEEDBACK_TOKEN` (require a shared secret on every data
-route), `FEEDBACK_DB`, `FEEDBACK_DIR`.
+route), `FEEDBACK_DB`, `FEEDBACK_DIR`, `FEEDBACK_ATTACH_DIR` (voice/video/files; defaults to `attachments/` beside the screenshots), `FEEDBACK_MAX_ATTACHMENT_MB` (default 200).
 
 **If the project uses a hosted collector, skip this** — nothing to start locally.
 Point the CLI at it instead:
@@ -236,19 +284,36 @@ the local SQLite DB directly, so it works even if the server process is stopped.
 commands run against a hosted collector over HTTP — remote screenshots are downloaded
 to `server/screenshots/remote/` so `screenshot_abs` is still a file you can Read.
 
+**Walkthrough pins are worked like any other item.** `show <pin id>` adds a
+`walkthrough` block: `said` (the speech for that part), `timeline_text` (speech +
+events in order), `frames_abs` (a contact sheet of just that part of the video —
+Read it), `video_abs` + `video_from_seconds`. `show <walkthrough id>` gives the
+whole `timeline_text` and the list of pins. `next` skips a walkthrough that has
+pins; resolve the pins and the walkthrough resolves itself (reopening a pin reopens
+it). Deleting a walkthrough deletes its pins.
+
 1. **List what's open** (optionally scope to one project):
    ```bash
    node "$SKILL_DIR/server/feedback-cli.js" list --status open
    # node "$SKILL_DIR/server/feedback-cli.js" list --status open --project my-app
    ```
 
-2. **Open one item in full** — gives you the text, the exact page URL, the CSS
+2. **Open one item in full**. Gives you the text, the exact page URL, the CSS
    `selector` of the element, click coordinates, `screenshot_abs`, and the debug
    snapshot (`console_logs`, `network_logs`, and `capture_error` if the screenshot
    failed):
    ```bash
    node "$SKILL_DIR/server/feedback-cli.js" show <id>
    ```
+   **Check `attachments[]`** (voice notes, screen recordings, images, files). Each
+   has `file_abs` (a local file; remote ones are downloaded) and, for audio/video,
+   the live `transcript`. You can't hear audio, so rely on the transcript; it is
+   usually also the note's `text`. For a **video**, `frames_abs` is a 3×4 contact
+   sheet of frames across the clip (made with ffmpeg, cached). **Read it** to see
+   what the user showed, alongside what they said. Read image attachments
+   directly. If `has_drawing` is 1, the user's arrows/boxes/text are in the
+   screenshot.
+
    **Read the `screenshot_abs` PNG** with the Read tool — the numbered pin marks
    exactly where the user clicked. Combine the screenshot, the selector, and the URL
    to locate the relevant code and make the fix. Check `console_logs` for errors and
@@ -297,5 +362,13 @@ If you'd rather use HTTP than the CLI, the collector exposes:
 `GET /feedback?status=open`, `GET /feedback/:id`,
 `POST /feedback/:id/resolve` (body `{"note":"…"}`), `POST /feedback/:id/reopen`,
 `PATCH /feedback/:id` (body `{"text":"…"}`, edit), `DELETE /feedback/:id`,
-`GET /screenshots/<file>`, `GET /vendor/snapdom.js` & `GET /vendor/html2canvas.js`
+`GET /screenshots/<file>`,
+`POST /feedback/:id/attachments` (raw body, `Content-Type` = file type, meta as
+URI-encoded JSON in `X-Attachment-Meta`: `{kind,name,transcript,durationMs}`),
+`GET /attachments/<file>` (Range-aware);
+walkthroughs: `POST /uploads/raw` (raw body → `{path}`), `POST /uploads`
+`{project,kind,name,mime}` → `{key,upload_id}`, `PUT /uploads/:key/parts/:n?upload_id=`
+(in order; all but the last the same size, ≥5 MiB), `POST /uploads/:key/complete`
+`{upload_id,parts}`, `POST /uploads/:key/abort`, `POST /walkthroughs` (saves the
+walkthrough + an item per pin), `GET /walkthrough-recorder.js`; `GET /vendor/snapdom.js` & `GET /vendor/html2canvas.js`
 (bundled capture engines), `GET /health`.

@@ -128,6 +128,8 @@ npm install
 npx wrangler d1 create web-feedback          # paste database_id into wrangler.toml
 npx wrangler r2 bucket create web-feedback-shots
 npm run migrate                              # creates the feedback table on D1
+npm run migrate:2                            # v1.2: attachments table + has_drawing
+npm run migrate:3                            # v1.3: walkthrough columns
 
 npx wrangler secret put FEEDBACK_TOKEN       # paste `openssl rand -hex 24`
 npm run deploy                               # runs build.mjs, then wrangler deploy
@@ -139,7 +141,20 @@ Worker has no filesystem), so **re-run `npm run deploy` after every widget chang
 You get `https://web-feedback-collector.<subdomain>.workers.dev` — or attach a
 custom domain in the Cloudflare dashboard (Workers → your worker → Domains).
 
-**R2 is recommended, not required.** Without the bucket bound, screenshots under
+**Upgrading an existing Worker to v1.2 (voice / drawing / video / files):** run
+`npm run migrate:2` once, then `npm run deploy`. The migration only adds a column
+and a table, so existing feedback is untouched.
+
+**Upgrading to v1.3 (walkthroughs):** `npm run migrate:3` once, then
+`npm run deploy`. It only adds columns. Walkthrough videos go to R2 as multipart
+uploads (8 MB parts), so they are not bound by the 100 MB request cap.
+
+**Attachments need R2.** Voice notes, screen recordings and uploaded files are
+streamed into the same bucket under `att/`. Workers cap a request body at 100 MB
+(Free/Pro), so the widget limits each file to 95 MB and stops screen recordings
+at 5 minutes (~75 MB at 2 Mbps). Without R2, uploads return `501`.
+
+**R2 is recommended, not required** (for screenshots). Without the bucket bound, screenshots under
 ~700kB are stored inline in D1 and larger ones are dropped with an explanatory
 `capture_error` — full-page captures of a real app routinely exceed that, so bind
 R2 unless you're only smoke-testing.

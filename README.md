@@ -16,6 +16,8 @@ click it, and Claude has the pixel-accurate context to fix it.
 ## Highlights
 
 - **Shift+click anywhere** → comment box → annotated screenshot + pin.
+- **Speak, draw, record, attach** — dictate instead of typing (live transcript, audio kept), draw on the page (pen/arrow/box/text, burned into the screenshot), record screen + webcam, or attach/paste/drop files.
+- **Walkthroughs** — ⏺ records one continuous screen + mic + webcam session while you use the app; Shift+click drops pins, draw and attach as you go. Everything is timestamped against the video, and each pin becomes its own feedback item with its slice of transcript, screenshot, files and video frames.
 - **Modern-CSS-proof screenshots** — captures with [snapdom](https://github.com/zumerlab/snapdom), which renders through the browser, so `oklch()` / Tailwind v4 colors just work (html2canvas throws on these).
 - **Console + network capture** — recent `console.*`, uncaught errors, and `fetch`/XHR requests (with status codes) travel with each report, so Claude debugs with the exact runtime state.
 - **Per-URL pins** that persist across reloads and SPA navigation; click a pin to edit, resolve, or delete.

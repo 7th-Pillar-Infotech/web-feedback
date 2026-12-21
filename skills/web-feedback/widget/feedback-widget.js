@@ -8,11 +8,21 @@
  *
  * How it works for the user:
  *   - Hold SHIFT and click anywhere on the page.
- *   - A comment box opens at that spot. Type feedback, press Submit (or Ctrl/Cmd+Enter).
+ *   - A comment box opens at that spot. Type feedback — or 🎤 speak it (live
+ *     transcript + the audio is kept), ✏️ draw on the page (pen/arrow/box/text,
+ *     burned into the screenshot), 🎥 record screen + webcam while talking, or
+ *     📎 attach / paste / drop files. Submit (or Ctrl/Cmd+Enter).
  *   - The widget screenshots the page (html2canvas), draws a numbered pin at the
  *     click point, and POSTs everything to the local collector, which writes a
  *     SQLite row + saves the annotated PNG.
  *   - A numbered marker stays pinned on the page; a floating badge shows the count.
+ *   - ⏺ on the badge starts a WALKTHROUGH: a recorder tab (same origin, so the
+ *     app stays logged in) shows the app in a frame and records the screen,
+ *     mic and webcam continuously. Inside it, Shift+click drops pins without a
+ *     popup, ✏️/📎 add drawings and files, and everything is timestamped against
+ *     the video (see walkthrough-recorder.js). In that mode this script is the
+ *     "child": it reports pins, drawings, pasted files and page changes to the
+ *     recorder through window.parent.__WF_SHELL_API.
  *
  * Everything the widget adds is marked data-html2canvas-ignore so it never
  * appears inside its own screenshots.
@@ -62,11 +72,30 @@
         'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js',
       maxConsoleLogs: 200, // ring-buffer caps for the debug capture
       maxNetworkLogs: 100,
+      // Speech-to-text language (BCP-47, e.g. en-IN, ml-IN). ?lang= on the tag.
+      lang: scriptParams.get('lang') || navigator.language || 'en-US',
+      // Per-file cap. The Cloudflare Worker accepts ~95 MB a request.
+      maxUploadMB: Number(scriptParams.get('maxUploadMB')) || 95,
+      // Screen recordings stop themselves here (2 Mbps × 300 s ≈ 75 MB).
+      maxRecordSeconds: Number(scriptParams.get('maxRecordSeconds')) || 300,
+      // Walkthroughs upload while they record, so they can run much longer.
+      maxWalkthroughSeconds: Number(scriptParams.get('maxWalkthroughSeconds')) || 1800,
     },
     window.FEEDBACK_CONFIG || {}
   );
 
   let count = 0; // markers placed this session
+  // True while the draw overlay / a screen recording is active, so a stray
+  // Shift+click can't open a second composer over the suspended one.
+  let drawBusy = false;
+  let recordBusy = false;
+
+  // Inside a walkthrough recorder tab? Then this page is shown in its frame and
+  // reports to it instead of opening the comment box. Same origin by design.
+  let shell = null;
+  try {
+    if (window.parent !== window && window.parent.__WF_SHELL_API) shell = window.parent.__WF_SHELL_API;
+  } catch { /* cross-origin parent: not ours */ }
 
   // ---- debug capture: console logs + network requests ---------------------
   // Two ring buffers filled continuously from page load. A recent slice of each
@@ -249,6 +278,19 @@
     /* Resolved feedback keeps its pin exactly where it was left — it just turns
        green — so a human can verify the fix in place before the item is retired. */
     .wf-marker.wf-done{background:#16a34a}
+    /* Pins that came from a walkthrough, and the live pins drawn while recording. */
+    .wf-marker.wf-wt{box-shadow:0 0 0 3px #7c3aed,0 2px 6px rgba(0,0,0,.4)}
+    .wf-marker.wf-live-pin{background:#7c3aed;cursor:default;animation:wf-pop-in .25s ease-out}
+    @keyframes wf-pop-in{from{transform:scale(.3);opacity:0}to{transform:scale(1);opacity:1}}
+    .wf-wt-from{font-size:12px;color:#5b21b6;font-weight:600;margin-bottom:4px}
+    dialog.wf-pop.wf-viewer{width:560px}
+    .wf-viewer video{width:100%;max-height:52vh;background:#000;display:block;border-radius:6px}
+    .wf-viewer .wf-wt-pins{max-height:30vh;overflow:auto;margin-top:8px;display:flex;flex-direction:column;gap:4px}
+    .wf-viewer .wf-wt-pin{display:flex;gap:8px;align-items:flex-start;padding:6px;border-radius:6px;cursor:pointer;font-size:13px}
+    .wf-viewer .wf-wt-pin:hover{background:#f3f0ff}
+    .wf-viewer .wf-wt-pin b{color:#7c3aed;min-width:36px}
+    .wf-viewer .wf-wt-pin.done span{text-decoration:line-through;opacity:.6}
+    .wf-viewer .wf-body-pad{padding:10px 12px}
     .wf-marker.wf-flash{animation:wf-flash 1.2s ease-out 2}
     @keyframes wf-flash{0%{box-shadow:0 0 0 0 rgba(67,56,202,.9);transform:scale(1)}
       50%{box-shadow:0 0 0 14px rgba(67,56,202,0);transform:scale(1.35)}
@@ -320,11 +362,93 @@
       border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.3);opacity:0;transform:translateY(6px);
       transition:opacity .2s,transform .2s}
     .wf-toast.show{opacity:1;transform:translateY(0)}
+    /* ---- composer tools: speak / draw / record / attach ---- */
+    dialog.wf-composer{width:340px}
+    .wf-pop.wf-drop{outline:3px dashed #4338ca;outline-offset:-3px}
+    .wf-tools{display:flex;gap:6px;padding:6px 10px 8px;flex-wrap:wrap}
+    .wf-tools .wf-tool{flex:1 1 auto;background:#f1f1f4;color:#222;border:0;border-radius:8px;
+      padding:7px 6px;font:600 12px system-ui,sans-serif;cursor:pointer;white-space:nowrap}
+    .wf-tools .wf-tool:hover{background:#e4e4ea}
+    .wf-tools .wf-tool.wf-live{background:#e11d48;color:#fff;animation:wf-pulse 1.2s ease-in-out infinite}
+    @keyframes wf-pulse{50%{box-shadow:0 0 0 5px rgba(225,29,72,.25)}}
+    .wf-pop textarea[readonly]{background:#fff7f8}
+    .wf-atts{max-height:260px;overflow:auto;border-top:1px solid #eee}
+    .wf-atts:empty{display:none}
+    .wf-att{display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:12.5px}
+    .wf-att + .wf-att,.wf-preview + .wf-att{border-top:1px solid #f3f3f6}
+    .wf-att .wf-att-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .wf-att small{color:#8b8b96;margin-left:4px}
+    .wf-att button{background:#f1f1f4;color:#333;border:0;border-radius:6px;padding:3px 7px;
+      font:600 12px system-ui,sans-serif;cursor:pointer}
+    .wf-preview{padding:0 12px 8px}
+    .wf-preview audio{width:100%}
+    .wf-preview video,.wf-preview img{width:100%;max-height:200px;border-radius:6px;background:#000;object-fit:contain}
+    .wf-pop footer .wf-status{font-size:12px;color:#b91c1c;align-self:center;white-space:nowrap;
+      overflow:hidden;text-overflow:ellipsis;max-width:150px}
+    /* media in the pin popup */
+    .wf-medias{border-top:1px solid #eee;max-height:300px;overflow:auto;padding:4px 0}
+    .wf-media{padding:6px 12px}
+    .wf-media .wf-media-name{display:block;font-size:12.5px;color:#4338ca;text-decoration:none;
+      overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .wf-media small{color:#8b8b96;margin-left:6px}
+    .wf-media audio{width:100%;margin-top:4px}
+    .wf-media video,.wf-media img{width:100%;max-height:220px;margin-top:4px;border-radius:6px;background:#000;object-fit:contain}
+    .wf-transcript{font-size:12px;color:#555;font-style:italic;margin-top:3px;white-space:pre-wrap}
+    .wf-item .wf-media-badges{margin-left:4px}
+    /* draw mode */
+    dialog.wf-draw{position:fixed;inset:0;width:100vw;height:100vh;max-width:none;max-height:none;
+      margin:0;padding:0;border:0;background:rgba(17,17,40,.06);z-index:2147483647;overflow:hidden;
+      pointer-events:auto}
+    dialog.wf-draw::backdrop{background:transparent}
+    .wf-draw canvas{position:absolute;inset:0;touch-action:none}
+    .wf-draw-bar{position:absolute;top:12px;left:50%;transform:translateX(-50%);display:flex;
+      align-items:center;gap:4px;background:#111827;color:#fff;padding:6px 8px;border-radius:12px;
+      box-shadow:0 8px 24px rgba(0,0,0,.35);font:600 13px system-ui,sans-serif}
+    .wf-draw-bar button{background:transparent;color:#fff;border:0;border-radius:7px;min-width:30px;
+      height:30px;padding:0 8px;font:600 14px system-ui,sans-serif;cursor:pointer}
+    .wf-draw-bar button:hover{background:rgba(255,255,255,.14)}
+    .wf-draw-bar button.on{background:#4338ca}
+    .wf-draw-bar .wf-swatch{min-width:22px;width:22px;height:22px;padding:0;border-radius:50%;
+      background:var(--c);border:2px solid rgba(255,255,255,.35)}
+    .wf-draw-bar .wf-swatch.on{border-color:#fff;box-shadow:0 0 0 2px #4338ca}
+    .wf-draw-bar .wf-draw-done{background:#4338ca}
+    .wf-draw-bar .wf-draw-cancel{color:#cbd5e1}
+    .wf-draw-sep{width:1px;height:20px;background:rgba(255,255,255,.2);margin:0 4px}
+    /* In the walkthrough recorder its own bar sits at the top, so ours moves down. */
+    dialog.wf-draw.wf-in-shell .wf-draw-bar{top:auto;bottom:48px}
+    .wf-draw-tip{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);
+      background:rgba(17,17,17,.8);color:#fff;font:12px system-ui,sans-serif;padding:5px 10px;
+      border-radius:6px;pointer-events:none}
+    .wf-draw-text{position:absolute;transform:translateY(-4px);font:700 20px system-ui,sans-serif;
+      background:rgba(255,255,255,.92);border:1px dashed #4338ca;border-radius:4px;padding:2px 4px;
+      outline:none;min-width:160px}
+    /* recording */
+    .wf-recbar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;
+      display:flex;align-items:center;gap:10px;background:#111827;color:#fff;padding:8px 10px 8px 14px;
+      border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.35);font:600 13px system-ui,sans-serif;
+      pointer-events:auto;max-width:min(640px,94vw)}
+    .wf-recbar .wf-dot{width:10px;height:10px;border-radius:50%;background:#ef4444;flex:0 0 auto;
+      animation:wf-blink 1s steps(2,start) infinite}
+    @keyframes wf-blink{to{visibility:hidden}}
+    .wf-recbar .wf-rec-live{font-weight:400;opacity:.85;white-space:nowrap;overflow:hidden;
+      text-overflow:ellipsis;min-width:0;flex:1}
+    .wf-recbar button{border:0;border-radius:999px;padding:6px 12px;font:700 12px system-ui,sans-serif;cursor:pointer}
+    .wf-recbar .wf-rec-stop{background:#ef4444;color:#fff}
+    .wf-recbar .wf-rec-discard{background:rgba(255,255,255,.15);color:#fff;padding:6px 9px}
+    .wf-cam{position:fixed;left:20px;bottom:20px;width:168px;height:168px;border-radius:50%;
+      overflow:hidden;z-index:2147483646;border:4px solid #fff;box-shadow:0 8px 24px rgba(0,0,0,.35);
+      cursor:grab;pointer-events:auto;touch-action:none;background:#111}
+    .wf-cam video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1);pointer-events:none}
   `;
 
   const markerLayer = document.createElement('div');
   markerLayer.setAttribute('data-html2canvas-ignore', 'true');
   markerLayer.style.cssText = 'position:absolute;top:0;left:0;width:0;height:0;';
+  // Live walkthrough pins (child mode). Declared up here because ready() runs
+  // synchronously below and uses it.
+  const liveLayer = document.createElement('div');
+  liveLayer.setAttribute('data-html2canvas-ignore', 'true');
+  liveLayer.style.cssText = 'position:absolute;top:0;left:0;width:0;height:0;';
 
   const badge = document.createElement('div');
   badge.className = 'wf-badge';
@@ -335,6 +459,7 @@
     `<span class="wf-extra">` +
     `<small>Shift+click to add feedback</small>` +
     `<span class="wf-sep"></span>` +
+    `<button class="wf-badge-btn wf-walk" type="button" title="Record a walkthrough: talk through the app while it records; Shift+click to drop pins, draw and attach as you go">⏺</button>` +
     `<button class="wf-badge-btn wf-toggle" type="button" title="Hide/show markers on this page">👁</button>` +
     `<button class="wf-badge-btn wf-open-panel" type="button" title="Open the issues list">☰</button>` +
     `</span>`;
@@ -375,12 +500,17 @@
   function ready() {
     document.head.appendChild(style);
     document.body.appendChild(markerLayer);
+    if (shell) return readyInShell();
     document.body.appendChild(badge);
     document.body.appendChild(panel);
     buildPanel();
     restoreBadgePosition();
     makeDraggable(badge);
     applyMarkerVisibility();
+    badge.querySelector('.wf-walk').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openWalkthrough();
+    });
     badge.querySelector('.wf-toggle').addEventListener('click', (e) => {
       e.stopPropagation();
       setMarkersHidden(!markersHidden);
@@ -440,6 +570,20 @@
       badge.style.bottom = 'auto';
       badge.style.left = x + 'px';
       badge.style.top = y + 'px';
+      anchorBadge();
+    }
+  }
+
+  // The badge grows when it expands. On the right half of the screen, pin its
+  // right edge instead of its left so it grows leftwards and stays on screen.
+  function anchorBadge() {
+    const r = badge.getBoundingClientRect();
+    if (r.left + r.width / 2 > window.innerWidth / 2) {
+      badge.style.right = Math.max(4, window.innerWidth - r.right) + 'px';
+      badge.style.left = 'auto';
+    } else {
+      badge.style.left = Math.max(4, r.left) + 'px';
+      badge.style.right = 'auto';
     }
   }
 
@@ -490,6 +634,7 @@
             JSON.stringify({ x: parseInt(el.style.left, 10), y: parseInt(el.style.top, 10) })
           );
         } catch { /* ignore */ }
+        anchorBadge();
       } else {
         // A press that didn't drag is a tap: expand/collapse. Touch devices have
         // no hover, so this is the only way in for them.
@@ -540,7 +685,7 @@
     markerLayer.replaceChildren(); // drop pins from the page we may have left
     const here = normalizeUrl(location.href);
     items
-      .filter((f) => normalizeUrl(f.url) === here)
+      .filter((f) => normalizeUrl(f.url) === here && f.kind !== 'walkthrough' && f.page_x != null)
       .forEach((f) =>
         placeMarker({
           id: f.id,
@@ -550,6 +695,12 @@
           y: f.page_y,
           status: f.status,
           note: f.resolution_note,
+          attachments: f.attachments || [],
+          has_drawing: f.has_drawing,
+          screenshot: f.screenshot,
+          session_id: f.session_id,
+          t_ms: f.t_ms,
+          t_end_ms: f.t_end_ms,
         })
       );
     updateBadgeCount();
@@ -600,6 +751,7 @@
     const now = normalizeUrl(location.href);
     if (now === lastUrl) return;
     lastUrl = now;
+    if (shell) { shellNav(); return; }
     markerLayer.replaceChildren(); // drop the old route's pins immediately
     refresh();
   }
@@ -730,6 +882,19 @@
     ctx.fillText(String(number), cx, cy);
   }
 
+  // Burn the user's drawing (page-coordinate shapes) into the captured canvas,
+  // using the same CSS-px → canvas mapping as drawPin.
+  function drawShapesOnShot(canvas, shapes, cssW, cssH) {
+    const ctx = canvas.getContext('2d');
+    const m = typeof ctx.getTransform === 'function' ? ctx.getTransform() : { a: 1, d: 1 };
+    const sx = (cssW ? canvas.width / cssW : 1) / (m.a || 1);
+    const sy = (cssH ? canvas.height / cssH : 1) / (m.d || 1);
+    ctx.save();
+    ctx.scale(sx, sy);
+    drawShapes(ctx, shapes, 0, 0);
+    ctx.restore();
+  }
+
   // Run fn() with every widget-owned node hidden, then restore them exactly as
   // they were (even if fn throws). Everything the widget adds carries
   // data-html2canvas-ignore, so that attribute is the selector.
@@ -747,7 +912,7 @@
   // Screenshot the full page and draw a numbered pin at the click point.
   // Returns { dataUrl, error } — error is a human-readable reason on failure so
   // the miss is never silent (the feedback still records without a screenshot).
-  async function capture(pageX, pageY, number) {
+  async function capture(pageX, pageY, number, shapes) {
     const cap = await loadCapturer();
     if (!cap) return { dataUrl: null, error: captureLoadError || 'capture engine failed to load.' };
 
@@ -762,9 +927,22 @@
         // passing either of those produces an entirely blank canvas (verified on
         // a real app — content present without them, zero content with them).
         // Hiding is also engine-agnostic, so it can't rot with a snapdom upgrade.
-        canvas = await withWidgetHidden(() =>
-          cap.lib.toCanvas(de, { backgroundColor: opaqueBackground() })
-        );
+        // A scrolled page comes out shifted up by the scroll offset (its top cut
+        // off, drawings and pins misplaced), so capture from the top and put the
+        // scroll back straight after — a blink, not a jump.
+        const sx = window.scrollX, sy = window.scrollY;
+        const html = document.documentElement;
+        const prevBehavior = html.style.scrollBehavior;
+        html.style.scrollBehavior = 'auto';
+        if (sx || sy) window.scrollTo(0, 0);
+        try {
+          canvas = await withWidgetHidden(() =>
+            cap.lib.toCanvas(de, { backgroundColor: opaqueBackground() })
+          );
+        } finally {
+          if (sx || sy) window.scrollTo(sx, sy);
+          html.style.scrollBehavior = prevBehavior;
+        }
       } else {
         canvas = await cap.lib(de, {
           useCORS: true,
@@ -777,7 +955,8 @@
           windowHeight: de.scrollHeight,
         });
       }
-      drawPin(canvas, pageX, pageY, number, de.scrollWidth, de.scrollHeight);
+      if (shapes && shapes.length) drawShapesOnShot(canvas, shapes, de.scrollWidth, de.scrollHeight);
+      if (number != null) drawPin(canvas, pageX, pageY, number, de.scrollWidth, de.scrollHeight);
       return { dataUrl: canvas.toDataURL('image/png'), error: null };
     } catch (e) {
       const msg = String((e && e.message) || e);
@@ -792,7 +971,7 @@
   function placeMarker(pin) {
     const done = pin.status === 'resolved';
     const m = document.createElement('div');
-    m.className = 'wf-marker' + (done ? ' wf-done' : '');
+    m.className = 'wf-marker' + (done ? ' wf-done' : '') + (pin.session_id ? ' wf-wt' : '');
     m.setAttribute('data-html2canvas-ignore', 'true');
     m.dataset.wfId = pin.id;
     m.style.left = pin.x + 'px';
@@ -851,10 +1030,14 @@
     const vx = pin.x - window.scrollX;
     const vy = pin.y - window.scrollY;
     pop.style.left = Math.max(8, Math.min(vx, vw - 288)) + 'px';
+    const rich = (pin.attachments && pin.attachments.length) || pin.screenshot || pin.session_id;
+    if (rich) pop.style.width = '340px';
     pop.style.top = Math.max(8, Math.min(vy + 8, vh - 240)) + 'px';
     pop.innerHTML = `
       <header><span>Feedback #${pin.number}${done ? ' ✔ resolved' : ''}</span><span style="cursor:pointer" data-wf-x>✕</span></header>
       <textarea autofocus></textarea>
+      ${walkthroughClipHtml(pin)}
+      ${mediaListHtml(pin)}
       <footer>
         <button class="wf-delete" type="button">Delete</button>
         <span class="wf-spacer"></span>
@@ -862,6 +1045,12 @@
         <button class="wf-submit wf-save" type="button">Save</button>
       </footer>`;
     showDialog(pop);
+    // Re-clamp now that the media list has a height.
+    const h = pop.offsetHeight;
+    pop.style.left = Math.max(8, Math.min(vx, vw - pop.offsetWidth - 8)) + 'px';
+    pop.style.top = Math.max(8, Math.min(vy + 8, vh - h - 8)) + 'px';
+    pop._cleanup = [() => pop.querySelectorAll('audio,video').forEach((m) => { try { m.pause(); } catch { /* ignore */ } })];
+    pop.querySelectorAll('video[data-wf-start]').forEach((v) => seekable(v, Number(v.dataset.wfStart) / 1000));
 
     const textarea = pop.querySelector('textarea');
     textarea.value = pin.text;
@@ -1024,10 +1213,12 @@
             return `
               <div class="wf-item${done ? ' done' : ''}" data-id="${f.id}" data-url="${escapeHtml(f.url)}"
                    title="${escapeHtml(f.text)}">
-                <span class="wf-num">${f.number}</span>
+                <span class="wf-num">${f.kind === 'walkthrough' ? '🎬' : f.number}</span>
                 <div class="wf-body">
-                  <div class="wf-text">${escapeHtml(f.text)}</div>
+                  <div class="wf-text">${f.kind === 'walkthrough' ? '<b>#' + f.number + '</b> ' : ''}${escapeHtml(f.text)}</div>
                   <div class="wf-meta">${escapeHtml(timeAgo(f.created_at))}${
+                    mediaBadges(f) ? ' · <span class="wf-media-badges">' + mediaBadges(f) + '</span>' : ''
+                  }${
                     done && f.resolution_note ? ' · ' + escapeHtml(f.resolution_note) : ''
                   }</div>
                 </div>
@@ -1048,6 +1239,8 @@
       const id = Number(row.dataset.id);
       row.addEventListener('click', (e) => {
         if (e.target.closest('.wf-act')) return;
+        const f = items.find((x) => x.id === id);
+        if (f && f.kind === 'walkthrough') { openWalkthroughViewer(f); return; }
         goToItem(id, row.dataset.url);
       });
       const act = row.querySelector('.wf-act');
@@ -1076,11 +1269,553 @@
     location.href = url;
   }
 
+  // ---- media: voice, drawing, screen recording, attachments ----------------
+  // The composer can carry more than text. Everything here produces either
+  // `shapes` (a drawing, burned into the screenshot) or `atts` (files uploaded
+  // to the collector after the feedback row exists).
+
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  const hasMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  const hasDisplay = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia && window.MediaRecorder);
+
+  function pickMime(list) {
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+    return list.find((m) => { try { return MediaRecorder.isTypeSupported(m); } catch { return false; } }) || '';
+  }
+
+  function fmtDur(ms) {
+    const s = Math.max(0, Math.round((ms || 0) / 1000));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  function fmtSize(n) {
+    if (!Number.isFinite(n)) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return Math.round(n / 1024) + ' kB';
+    return (n / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+  function kindOf(mime) {
+    const m = String(mime || '');
+    if (m.startsWith('image/')) return 'image';
+    if (m.startsWith('video/')) return 'video';
+    if (m.startsWith('audio/')) return 'audio';
+    return 'file';
+  }
+
+  const KIND_ICON = { audio: '🎤', video: '🎥', image: '🖼', file: '📎' };
+
+  // Live speech-to-text via the browser's built-in recognizer (Chrome, Edge,
+  // Safari). onUpdate(finalText, interimText) fires as words arrive. Chrome ends
+  // a "continuous" session on its own after a pause, so we restart it until
+  // stop() is called. Returns null where the API doesn't exist (Firefox).
+  function createDictation(onUpdate, onFatal) {
+    if (!SpeechRec) return null;
+    let active = false;
+    let finals = '';
+    let rec = null;
+    let endWaiter = null;
+
+    function boot() {
+      rec = new SpeechRec();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = CONFIG.lang;
+      rec.onresult = (e) => {
+        let interim = '';
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const r = e.results[i];
+          const t = (r[0] && r[0].transcript) || '';
+          if (r.isFinal) finals = (finals ? finals.replace(/\s*$/, ' ') : '') + t.trim();
+          else interim += t;
+        }
+        onUpdate(finals, interim.trim());
+      };
+      rec.onerror = (e) => {
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') {
+          active = false;
+          if (onFatal) onFatal(e.error);
+        }
+      };
+      rec.onend = () => {
+        if (active) {
+          try { rec.start(); } catch { setTimeout(() => active && boot(), 250); }
+          return;
+        }
+        if (endWaiter) { endWaiter(); endWaiter = null; }
+      };
+      try { rec.start(); } catch (err) { if (onFatal) onFatal(String(err && err.message || err)); }
+    }
+
+    return {
+      start() { active = true; boot(); },
+      // Resolves once the recognizer has flushed its last final result.
+      stop() {
+        active = false;
+        return new Promise((resolve) => {
+          const done = () => { onUpdate(finals, ''); resolve(finals); };
+          if (!rec) return done();
+          endWaiter = done;
+          setTimeout(() => { if (endWaiter) { endWaiter = null; done(); } }, 1500);
+          try { rec.stop(); } catch { endWaiter = null; done(); }
+        });
+      },
+      get text() { return finals; },
+    };
+  }
+
+  // Record a MediaStream to a Blob. stop() resolves { blob, durationMs, mime }.
+  function recordStream(stream, mimeList, bitrate) {
+    const mime = pickMime(mimeList);
+    const opts = {};
+    if (mime) opts.mimeType = mime;
+    if (bitrate) opts.videoBitsPerSecond = bitrate;
+    const mr = new MediaRecorder(stream, opts);
+    const chunks = [];
+    mr.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    const started = Date.now();
+    mr.start(1000);
+    return {
+      started,
+      stop() {
+        return new Promise((resolve) => {
+          const finish = () => {
+            const type = (mr.mimeType || mime || '').split(';')[0] || 'application/octet-stream';
+            resolve({ blob: new Blob(chunks, { type }), durationMs: Date.now() - started, mime: type });
+          };
+          if (mr.state === 'inactive') return finish();
+          mr.onstop = finish;
+          try { mr.stop(); } catch { finish(); }
+        });
+      },
+    };
+  }
+
+  function stopTracks(...streams) {
+    streams.forEach((s) => s && s.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } }));
+  }
+
+  // ---- drawing --------------------------------------------------------------
+  // Shapes are stored in PAGE coordinates (CSS px) so they line up with the
+  // full-page screenshot no matter where the page was scrolled while drawing.
+  const DRAW_COLORS = ['#e11d48', '#f59e0b', '#2563eb', '#16a34a', '#111111'];
+
+  function drawShapes(ctx, shapes, ox, oy) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const s of shapes) {
+      ctx.strokeStyle = s.color;
+      ctx.fillStyle = s.color;
+      ctx.lineWidth = s.width || 4;
+      if (s.type === 'pen') {
+        const pts = s.points || [];
+        if (!pts.length) continue;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0] - ox, pts[0][1] - oy);
+        if (pts.length === 1) ctx.lineTo(pts[0][0] - ox + 0.1, pts[0][1] - oy + 0.1);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0] - ox, pts[i][1] - oy);
+        ctx.stroke();
+      } else if (s.type === 'rect') {
+        ctx.strokeRect(
+          Math.min(s.x1, s.x2) - ox, Math.min(s.y1, s.y2) - oy,
+          Math.abs(s.x2 - s.x1), Math.abs(s.y2 - s.y1)
+        );
+      } else if (s.type === 'arrow') {
+        const x1 = s.x1 - ox, y1 = s.y1 - oy, x2 = s.x2 - ox, y2 = s.y2 - oy;
+        const a = Math.atan2(y2 - y1, x2 - x1);
+        const head = 14 + ctx.lineWidth * 2;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+        ctx.lineTo(x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+        ctx.closePath();
+        ctx.fill();
+      } else if (s.type === 'text') {
+        ctx.font = `700 ${s.size || 20}px system-ui, sans-serif`;
+        ctx.textBaseline = 'top';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = '#fff';
+        ctx.strokeText(s.text, s.x - ox, s.y - oy);
+        ctx.fillText(s.text, s.x - ox, s.y - oy);
+      }
+    }
+    ctx.restore();
+  }
+
+  // Full-screen draw mode. Resolves with the new shapes array (Done) or null
+  // (Cancel / Esc). Rendered as a modal <dialog> so it sits above everything,
+  // app modals included. The wheel still scrolls the page underneath, and
+  // shapes stay glued to the content because they're kept in page coordinates.
+  function openDrawMode(initial, pin) {
+    return new Promise((resolve) => {
+      const shapes = initial.slice();
+      let tool = 'pen';
+      let color = DRAW_COLORS[0];
+      let current = null;
+
+      const dlg = document.createElement('dialog');
+      dlg.className = 'wf-draw' + (shell ? ' wf-in-shell' : '');
+      dlg.setAttribute('data-html2canvas-ignore', 'true');
+      dlg.innerHTML = `
+        <canvas></canvas>
+        <div class="wf-draw-bar">
+          <button type="button" data-tool="pen" title="Pen (P)">✏️</button>
+          <button type="button" data-tool="arrow" title="Arrow (A)">↗</button>
+          <button type="button" data-tool="rect" title="Box (B)">▭</button>
+          <button type="button" data-tool="text" title="Text (T)">T</button>
+          <span class="wf-draw-sep"></span>
+          ${DRAW_COLORS.map((c) => `<button type="button" class="wf-swatch" data-color="${c}" style="--c:${c}" title="${c}"></button>`).join('')}
+          <span class="wf-draw-sep"></span>
+          <button type="button" data-act="undo" title="Undo (⌘Z)">↶</button>
+          <button type="button" data-act="clear" title="Clear all">🗑</button>
+          <span class="wf-draw-sep"></span>
+          <button type="button" data-act="cancel" class="wf-draw-cancel">Cancel</button>
+          <button type="button" data-act="done" class="wf-draw-done">Done</button>
+        </div>
+        <div class="wf-draw-tip">Draw on the page · scroll works · Esc to cancel</div>`;
+      document.body.appendChild(dlg);
+      isolate(dlg);
+      try { dlg.showModal(); } catch { dlg.show && dlg.show(); }
+
+      const canvas = dlg.querySelector('canvas');
+      const ctx = canvas.getContext('2d');
+      const dpr = window.devicePixelRatio || 1;
+
+      function size() {
+        canvas.width = Math.round(window.innerWidth * dpr);
+        canvas.height = Math.round(window.innerHeight * dpr);
+        canvas.style.width = window.innerWidth + 'px';
+        canvas.style.height = window.innerHeight + 'px';
+        redraw();
+      }
+
+      function redraw() {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+        const all = current ? shapes.concat([current]) : shapes;
+        drawShapes(ctx, all, window.scrollX, window.scrollY);
+        if (pin) {
+          // Ghost of the feedback pin so you can see which spot you're annotating.
+          const x = pin.x - window.scrollX, y = pin.y - window.scrollY;
+          ctx.beginPath();
+          ctx.arc(x, y, 13, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(225,29,72,.85)';
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#fff';
+          ctx.stroke();
+          ctx.fillStyle = '#fff';
+          ctx.font = '700 13px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(pin.number), x, y);
+          ctx.textAlign = 'start';
+        }
+      }
+
+      function syncBar() {
+        dlg.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === tool));
+        dlg.querySelectorAll('[data-color]').forEach((b) => b.classList.toggle('on', b.dataset.color === color));
+        canvas.style.cursor = tool === 'text' ? 'text' : 'crosshair';
+      }
+
+      const pageXY = (e) => [e.clientX + window.scrollX, e.clientY + window.scrollY];
+
+      function placeText(e) {
+        const input = document.createElement('input');
+        input.className = 'wf-draw-text';
+        input.placeholder = 'Type, then Enter';
+        input.style.left = e.clientX + 'px';
+        input.style.top = e.clientY + 'px';
+        input.style.color = color;
+        const [px, py] = pageXY(e);
+        dlg.appendChild(input);
+        requestAnimationFrame(() => input.focus());
+        let committed = false;
+        const commit = () => {
+          if (committed) return;
+          committed = true;
+          const t = input.value.trim();
+          if (t) shapes.push({ type: 'text', color, x: px, y: py, text: t, size: 20 });
+          input.remove();
+          redraw();
+        };
+        input.addEventListener('keydown', (k) => {
+          k.stopPropagation();
+          if (k.key === 'Enter') { k.preventDefault(); commit(); }
+          if (k.key === 'Escape') { k.preventDefault(); committed = true; input.remove(); }
+        });
+        input.addEventListener('blur', commit);
+      }
+
+      canvas.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        if (tool === 'text') { e.preventDefault(); placeText(e); return; }
+        const [x, y] = pageXY(e);
+        current =
+          tool === 'pen'
+            ? { type: 'pen', color, width: 4, points: [[x, y]] }
+            : { type: tool, color, width: 4, x1: x, y1: y, x2: x, y2: y };
+        try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        redraw();
+      });
+      canvas.addEventListener('pointermove', (e) => {
+        if (!current) return;
+        const [x, y] = pageXY(e);
+        if (current.type === 'pen') current.points.push([x, y]);
+        else { current.x2 = x; current.y2 = y; }
+        redraw();
+      });
+      const endStroke = () => {
+        if (!current) return;
+        const tiny = current.type !== 'pen' && Math.hypot(current.x2 - current.x1, current.y2 - current.y1) < 4;
+        if (!tiny) shapes.push(current);
+        current = null;
+        redraw();
+      };
+      canvas.addEventListener('pointerup', endStroke);
+      canvas.addEventListener('pointercancel', endStroke);
+
+      // The page under a modal dialog is inert, so scroll it ourselves.
+      dlg.addEventListener('wheel', (e) => { e.preventDefault(); window.scrollBy(e.deltaX, e.deltaY); }, { passive: false });
+      const onScroll = () => redraw();
+      window.addEventListener('scroll', onScroll, true);
+      window.addEventListener('resize', size);
+
+      function finish(result) {
+        window.removeEventListener('scroll', onScroll, true);
+        window.removeEventListener('resize', size);
+        try { dlg.close(); } catch { /* ignore */ }
+        dlg.remove();
+        drawBusy = false;
+        resolve(result);
+      }
+
+      dlg.addEventListener('click', (e) => {
+        const b = e.target.closest('button');
+        if (!b) return;
+        if (b.dataset.tool) tool = b.dataset.tool;
+        if (b.dataset.color) color = b.dataset.color;
+        if (b.dataset.act === 'undo') shapes.pop();
+        if (b.dataset.act === 'clear') shapes.length = 0;
+        if (b.dataset.act === 'cancel') return finish(null);
+        if (b.dataset.act === 'done') return finish(shapes);
+        syncBar();
+        redraw();
+      });
+      dlg.addEventListener('keydown', (e) => {
+        if (e.target.tagName === 'INPUT') return;
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); shapes.pop(); redraw(); }
+        const map = { p: 'pen', a: 'arrow', b: 'rect', t: 'text' };
+        if (!e.metaKey && !e.ctrlKey && map[e.key.toLowerCase()]) { tool = map[e.key.toLowerCase()]; syncBar(); }
+        if (e.key === 'Enter') finish(shapes);
+      });
+      dlg.addEventListener('cancel', (e) => { e.preventDefault(); finish(null); });
+
+      drawBusy = true;
+      syncBar();
+      size();
+    });
+  }
+
+  // ---- screen + webcam recording ---------------------------------------------
+  // Loom-style: the tab (or any screen the user picks) is recorded with the
+  // microphone, and a live webcam bubble floats on the page — so when the
+  // current tab is shared (the default we ask for) the bubble is in the video.
+  // The bubble is draggable. Speech is transcribed live into the composer.
+  async function startScreenRecording(onTranscript) {
+    // getDisplayMedia must be the FIRST await so it runs inside the click's
+    // user activation.
+    const display = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 30 },
+      audio: false,
+      preferCurrentTab: true,
+      selfBrowserSurface: 'include',
+      surfaceSwitching: 'exclude',
+      systemAudio: 'exclude',
+    });
+
+    let cam = null;
+    let mic = null;
+    try {
+      cam = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true },
+        video: { width: { ideal: 480 }, height: { ideal: 480 }, facingMode: 'user' },
+      });
+    } catch {
+      try { mic = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { /* silent video */ }
+    }
+    const audioTracks = (cam || mic) ? (cam || mic).getAudioTracks() : [];
+    const mixed = new MediaStream([...display.getVideoTracks(), ...audioTracks]);
+    const rec = recordStream(
+      mixed,
+      ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'],
+      2000000
+    );
+
+    // Webcam bubble (on the page, so tab capture records it).
+    let bubble = null;
+    if (cam && cam.getVideoTracks().length) {
+      bubble = document.createElement('div');
+      bubble.className = 'wf-cam';
+      bubble.setAttribute('data-html2canvas-ignore', 'true');
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      v.srcObject = new MediaStream(cam.getVideoTracks());
+      bubble.appendChild(v);
+      document.body.appendChild(bubble);
+      v.play().catch(() => {});
+      makeFloatingDraggable(bubble);
+    }
+
+    // Floating control bar.
+    const bar = document.createElement('div');
+    bar.className = 'wf-recbar';
+    bar.setAttribute('data-html2canvas-ignore', 'true');
+    bar.innerHTML = `<span class="wf-dot"></span><b class="wf-rec-time">0:00</b>
+      <span class="wf-rec-live">${SpeechRec ? 'Listening…' : 'Recording'}</span>
+      <button type="button" class="wf-rec-stop">■ Stop</button>
+      <button type="button" class="wf-rec-discard" title="Discard recording">✕</button>`;
+    document.body.appendChild(bar);
+    isolate(bar);
+    const live = bar.querySelector('.wf-rec-live');
+
+    const dict = createDictation((fin, interim) => {
+      const t = (fin + (interim ? ' ' + interim : '')).trim();
+      if (t) live.textContent = t.length > 70 ? '…' + t.slice(-70) : t;
+      onTranscript(fin, interim);
+    });
+    if (dict) dict.start();
+
+    const timeEl = bar.querySelector('.wf-rec-time');
+    const stopBtn = bar.querySelector('.wf-rec-stop');
+    const tick = setInterval(() => {
+      const ms = Date.now() - rec.started;
+      timeEl.textContent = fmtDur(ms);
+      if (ms >= CONFIG.maxRecordSeconds * 1000) stopBtn.click();
+    }, 250);
+
+    return new Promise((resolve) => {
+      let ended = false;
+      async function end(keep) {
+        if (ended) return;
+        ended = true;
+        clearInterval(tick);
+        const transcript = dict ? await dict.stop() : '';
+        const out = await rec.stop();
+        stopTracks(display, cam, mic);
+        bar.remove();
+        if (bubble) bubble.remove();
+        resolve(keep ? { ...out, transcript } : null);
+      }
+      stopBtn.addEventListener('click', () => end(true));
+      bar.querySelector('.wf-rec-discard').addEventListener('click', () => end(false));
+      // The browser's own "Stop sharing" button ends the display track.
+      display.getVideoTracks().forEach((t) => t.addEventListener('ended', () => end(true)));
+    });
+  }
+
+  function makeFloatingDraggable(el) {
+    let sx = 0, sy = 0, ox = 0, oy = 0, on = false;
+    el.addEventListener('pointerdown', (e) => {
+      on = true;
+      const r = el.getBoundingClientRect();
+      ox = r.left; oy = r.top; sx = e.clientX; sy = e.clientY;
+      el.style.left = ox + 'px'; el.style.top = oy + 'px';
+      el.style.right = 'auto'; el.style.bottom = 'auto';
+      try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!on) return;
+      el.style.left = Math.max(0, Math.min(window.innerWidth - el.offsetWidth, ox + e.clientX - sx)) + 'px';
+      el.style.top = Math.max(0, Math.min(window.innerHeight - el.offsetHeight, oy + e.clientY - sy)) + 'px';
+    });
+    const up = () => { on = false; };
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+  }
+
+  // ---- uploads --------------------------------------------------------------
+  // Raw body (no base64), metadata in a header. XHR rather than fetch so large
+  // recordings can report upload progress.
+  function uploadAttachment(feedbackId, att, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', CONFIG.server + '/feedback/' + feedbackId + '/attachments');
+      if (CONFIG.token) xhr.setRequestHeader('X-Feedback-Token', CONFIG.token);
+      xhr.setRequestHeader('Content-Type', att.blob.type || 'application/octet-stream');
+      // Headers have size limits (nginx: 8kB a line) — keep the meta small. The
+      // full transcript is in the feedback text anyway.
+      let transcript = att.transcript || '';
+      let meta = '';
+      for (;;) {
+        meta = encodeURIComponent(JSON.stringify({
+          kind: att.kind, name: att.name, transcript, durationMs: att.durationMs || null,
+        }));
+        if (meta.length <= 6000 || !transcript) break;
+        transcript = transcript.slice(0, Math.floor(transcript.length * 0.7)) + '…';
+      }
+      xhr.setRequestHeader('X-Attachment-Meta', meta);
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+      xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error('HTTP ' + xhr.status)));
+      xhr.onerror = () => reject(new Error('network error'));
+      xhr.send(att.blob);
+    });
+  }
+
+  // Served URL for a stored attachment/screenshot. <audio>/<video>/<img> can't
+  // send our header, so the token (if any) goes on the query string.
+  function mediaUrl(relPath) {
+    return CONFIG.server + '/' + String(relPath).replace(/^\/+/, '') +
+      (CONFIG.token ? '?token=' + encodeURIComponent(CONFIG.token) : '');
+  }
+
+  // Read-only list of an item's media, for the pin popup.
+  function mediaListHtml(f) {
+    const bits = [];
+    (f.attachments || []).forEach((a) => {
+      const url = escapeHtml(mediaUrl(a.path));
+      const label = `${KIND_ICON[a.kind] || '📎'} ${escapeHtml(a.name || a.kind)}` +
+        `<small>${[a.duration_ms ? fmtDur(a.duration_ms) : '', fmtSize(a.size)].filter(Boolean).join(' · ')}</small>`;
+      let player = '';
+      if (a.kind === 'audio') player = `<audio controls preload="metadata" src="${url}"></audio>`;
+      else if (a.kind === 'video') player = `<video controls preload="metadata" src="${url}"></video>`;
+      else if (a.kind === 'image') player = `<a href="${url}" target="_blank" rel="noopener"><img src="${url}" alt=""></a>`;
+      bits.push(`<div class="wf-media"><a class="wf-media-name" href="${url}" target="_blank" rel="noopener">${label}</a>${player}${
+        a.transcript && a.kind !== 'image' ? `<div class="wf-transcript">“${escapeHtml(a.transcript)}”</div>` : ''
+      }</div>`);
+    });
+    if (f.screenshot) {
+      bits.push(`<div class="wf-media"><a class="wf-media-name" href="${escapeHtml(mediaUrl(f.screenshot))}" target="_blank" rel="noopener">📷 Screenshot${f.has_drawing ? ' (with drawing)' : ''}</a></div>`);
+    }
+    return bits.length ? `<div class="wf-medias">${bits.join('')}</div>` : '';
+  }
+
+  function mediaBadges(f) {
+    const counts = {};
+    (f.attachments || []).forEach((a) => { counts[a.kind] = (counts[a.kind] || 0) + 1; });
+    const out = Object.keys(counts).map((k) => (KIND_ICON[k] || '📎') + (counts[k] > 1 ? counts[k] : ''));
+    if (f.has_drawing) out.push('✏️');
+    return out.join(' ');
+  }
+
+
   // ---- comment popover ----------------------------------------------------
   let openPop = null;
 
   function closePop() {
     if (openPop) {
+      (openPop._cleanup || []).forEach((fn) => { try { fn(); } catch { /* ignore */ } });
+      openPop._suspended = false;
       try {
         if (openPop.open && typeof openPop.close === 'function') openPop.close();
       } catch { /* not a dialog / already closed */ }
@@ -1110,7 +1845,13 @@
     }
     isolate(pop);
     pop.addEventListener('close', () => {
-      if (openPop === pop) { pop.remove(); openPop = null; }
+      // A composer hidden while drawing/recording is closed on purpose — keep it.
+      if (pop._suspended) return;
+      if (openPop === pop) {
+        (pop._cleanup || []).forEach((fn) => { try { fn(); } catch { /* ignore */ } });
+        pop.remove();
+        openPop = null;
+      }
     });
   }
 
@@ -1121,29 +1862,60 @@
     const targetEl = ev.target;
     const selector = cssSelector(targetEl);
     const elementText = (targetEl.textContent || '').trim().slice(0, 120);
+    const number = count + 1;
+
+    // Everything beyond the text: a drawing (shapes, burned into the screenshot)
+    // and files to upload once the feedback row exists.
+    const draft = { shapes: [], atts: [] };
+    let voice = null; // { dict, rec, stream, base } while the mic is live
 
     // A native <dialog> opened with showModal() sits in the browser top layer, so
     // it renders above any app modal/sidebar and makes the rest of the page inert —
     // which is what stops a focus-trap library from stealing focus from our input.
     const pop = document.createElement('dialog');
-    pop.className = 'wf-pop';
+    pop.className = 'wf-pop wf-composer';
     pop.setAttribute('data-html2canvas-ignore', 'true');
-    // Position at the click, in VIEWPORT coordinates (dialog is position:fixed).
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    pop.style.left = Math.max(8, Math.min(ev.clientX, vw - 288)) + 'px';
-    pop.style.top = Math.max(8, Math.min(ev.clientY + 8, vh - 224)) + 'px';
     pop.innerHTML = `
-      <header><span>Feedback #${count + 1}</span><span style="cursor:pointer" data-wf-x>✕</span></header>
-      <textarea placeholder="What's wrong or what would you change here?" autofocus></textarea>
+      <header><span>Feedback #${number}</span><span style="cursor:pointer" data-wf-x>✕</span></header>
+      <textarea placeholder="Type here — or tap 🎤 Speak and just talk." autofocus></textarea>
+      <div class="wf-tools">
+        <button type="button" class="wf-tool" data-t="voice" title="Speak — your words are typed for you">🎤 <span>Speak</span></button>
+        <button type="button" class="wf-tool" data-t="draw" title="Draw on the page">✏️ <span>Draw</span></button>
+        <button type="button" class="wf-tool" data-t="record" title="Record your screen + webcam while you talk">🎥 <span>Record</span></button>
+        <button type="button" class="wf-tool" data-t="attach" title="Attach images or files (you can also paste or drop them here)">📎 <span>Attach</span></button>
+        <input type="file" multiple hidden>
+      </div>
+      <div class="wf-atts"></div>
       <footer>
+        <span class="wf-status"></span>
+        <span class="wf-spacer"></span>
         <button class="wf-cancel" type="button">Cancel</button>
         <button class="wf-submit" type="button">Submit</button>
       </footer>`;
     showDialog(pop);
+    const clientX = ev.clientX;
+    const clientY = ev.clientY;
+    function place() {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const w = pop.offsetWidth || 340;
+      const h = pop.offsetHeight || 260;
+      pop.style.left = Math.max(8, Math.min(clientX, vw - w - 8)) + 'px';
+      pop.style.top = Math.max(8, Math.min(clientY + 8, vh - h - 8)) + 'px';
+    }
+    place();
 
     const textarea = pop.querySelector('textarea');
     const submitBtn = pop.querySelector('.wf-submit');
+    const statusEl = pop.querySelector('.wf-status');
+    const voiceBtn = pop.querySelector('[data-t="voice"]');
+    const fileInput = pop.querySelector('input[type=file]');
+    const attsEl = pop.querySelector('.wf-atts');
+    const objectUrls = [];
+    pop._cleanup = [
+      () => objectUrls.forEach((u) => URL.revokeObjectURL(u)),
+      () => { if (voice) { stopTracks(voice.stream); try { voice.dict && voice.dict.stop(); } catch { /* ignore */ } } },
+    ];
     // Focus after the dialog is in the top layer (next frame, so autofocus + inert
     // have settled and no app handler can pull focus back out).
     requestAnimationFrame(() => textarea.focus());
@@ -1151,24 +1923,221 @@
     pop.querySelector('[data-wf-x]').onclick = closePop;
     pop.querySelector('.wf-cancel').onclick = closePop;
 
+    // Hide the composer while drawing/recording without destroying it.
+    function suspend() {
+      pop._suspended = true;
+      try { pop.close(); } catch { /* ignore */ }
+    }
+    function resume() {
+      try { pop.showModal(); } catch { pop.show && pop.show(); }
+      pop._suspended = false;
+      place();
+      requestAnimationFrame(() => textarea.focus());
+    }
+
+    function say(msg) { statusEl.textContent = msg || ''; }
+
+    // Write dictated words after whatever was already typed.
+    function writeDictation(base, fin, interim) {
+      const spoken = (fin + (interim ? ' ' + interim : '')).trim();
+      textarea.value = base ? (spoken ? base.replace(/\s*$/, ' ') + spoken : base) : spoken;
+      textarea.scrollTop = textarea.scrollHeight;
+    }
+
+    function addAtt(att) {
+      const limit = CONFIG.maxUploadMB * 1024 * 1024;
+      if (att.blob.size > limit) {
+        toast(`${att.name} is ${fmtSize(att.blob.size)} — over the ${CONFIG.maxUploadMB} MB limit`);
+        return;
+      }
+      att.url = URL.createObjectURL(att.blob);
+      objectUrls.push(att.url);
+      draft.atts.push(att);
+      renderDraft();
+    }
+
+    function addFiles(files) {
+      Array.from(files || []).forEach((f) =>
+        addAtt({ kind: kindOf(f.type), name: f.name || 'pasted-image.png', blob: f })
+      );
+    }
+
+    function renderDraft() {
+      const rows = [];
+      if (draft.shapes.length) {
+        rows.push(`<div class="wf-att" data-i="draw"><span class="wf-att-ic">✏️</span>
+          <span class="wf-att-name">Drawing <small>${draft.shapes.length} mark${draft.shapes.length > 1 ? 's' : ''} · goes on the screenshot</small></span>
+          <button type="button" data-a="edit-draw" title="Edit drawing">✎</button>
+          <button type="button" data-a="rm-draw" title="Remove drawing">✕</button></div>`);
+      }
+      draft.atts.forEach((a, i) => {
+        const sub = [a.durationMs ? fmtDur(a.durationMs) : '', fmtSize(a.blob.size)].filter(Boolean).join(' · ');
+        const canPreview = a.kind === 'audio' || a.kind === 'video' || a.kind === 'image';
+        rows.push(`<div class="wf-att" data-i="${i}"><span class="wf-att-ic">${KIND_ICON[a.kind] || '📎'}</span>
+          <span class="wf-att-name">${escapeHtml(a.name)} <small>${sub}</small></span>
+          ${canPreview ? `<button type="button" data-a="preview" title="Preview">▶</button>` : ''}
+          <button type="button" data-a="rm" title="Remove">✕</button></div>
+          <div class="wf-preview" data-p="${i}" hidden></div>`);
+      });
+      attsEl.innerHTML = rows.join('');
+      place();
+    }
+
+    attsEl.addEventListener('click', async (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      const row = b.closest('.wf-att');
+      const i = row.dataset.i;
+      if (b.dataset.a === 'rm-draw') { draft.shapes = []; renderDraft(); }
+      if (b.dataset.a === 'edit-draw') await doDraw();
+      if (b.dataset.a === 'rm') { draft.atts.splice(Number(i), 1); renderDraft(); }
+      if (b.dataset.a === 'preview') {
+        const a = draft.atts[Number(i)];
+        const box = attsEl.querySelector(`[data-p="${i}"]`);
+        if (!box.hidden) { box.hidden = true; box.innerHTML = ''; place(); return; }
+        box.innerHTML =
+          a.kind === 'audio' ? `<audio controls src="${a.url}"></audio>`
+          : a.kind === 'video' ? `<video controls src="${a.url}"></video>`
+          : `<img src="${a.url}" alt="">`;
+        box.hidden = false;
+        place();
+        const m = box.querySelector('audio,video');
+        if (m) m.play().catch(() => {});
+      }
+    });
+
+    // ---- 🎤 Speak: live transcript into the textbox + keep the audio ----
+    async function startVoice() {
+      if (!hasMedia && !SpeechRec) { toast('This browser can’t record audio'); return; }
+      const base = textarea.value;
+      let stream = null;
+      let rec = null;
+      try {
+        if (hasMedia) {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+          rec = recordStream(stream, ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg']);
+        }
+      } catch (err) {
+        toast('Microphone blocked — allow mic access for this site');
+        console.warn('[web-feedback] mic failed:', err);
+        return;
+      }
+      const dict = createDictation(
+        (fin, interim) => writeDictation(base, fin, interim),
+        (why) => say(why === 'not-allowed' ? 'Speech-to-text blocked — audio still recording' : 'Speech-to-text unavailable — audio still recording')
+      );
+      if (dict) dict.start();
+      else say('No live transcript in this browser — audio is saved');
+      voice = { dict, rec, stream, base };
+      textarea.readOnly = !!dict;
+      voiceBtn.classList.add('wf-live');
+      voiceBtn.innerHTML = '■ <span>Stop</span>';
+      const t0 = Date.now();
+      voice.timer = setInterval(() => say('● Listening ' + fmtDur(Date.now() - t0)), 250);
+    }
+
+    async function stopVoice() {
+      if (!voice) return;
+      const v = voice;
+      voice = null;
+      clearInterval(v.timer);
+      say('Finishing…');
+      const transcript = v.dict ? await v.dict.stop() : '';
+      const out = v.rec ? await v.rec.stop() : null;
+      stopTracks(v.stream);
+      textarea.readOnly = false;
+      voiceBtn.classList.remove('wf-live');
+      voiceBtn.innerHTML = '🎤 <span>Speak</span>';
+      say('');
+      if (out && out.blob.size) {
+        const ext = out.mime.includes('mp4') ? 'm4a' : out.mime.includes('ogg') ? 'ogg' : 'webm';
+        addAtt({ kind: 'audio', name: `voice-note-${draft.atts.length + 1}.${ext}`, blob: out.blob, durationMs: out.durationMs, transcript });
+      }
+      textarea.focus();
+    }
+
+    voiceBtn.onclick = () => (voice ? stopVoice() : startVoice());
+
+    // ---- ✏️ Draw ----
+    async function doDraw() {
+      if (voice) await stopVoice();
+      suspend();
+      const shapes = await openDrawMode(draft.shapes, { x: pageX, y: pageY, number });
+      if (shapes) draft.shapes = shapes;
+      resume();
+      renderDraft();
+    }
+    pop.querySelector('[data-t="draw"]').onclick = doDraw;
+
+    // ---- 🎥 Record (screen + webcam bubble + live transcript) ----
+    pop.querySelector('[data-t="record"]').onclick = async () => {
+      if (!hasDisplay) { toast('Screen recording isn’t supported in this browser'); return; }
+      if (voice) { toast('Stop the voice note first'); return; }
+      const base = textarea.value;
+      recordBusy = true;
+      suspend();
+      let result = null;
+      try {
+        result = await startScreenRecording((fin, interim) => writeDictation(base, fin, interim));
+      } catch (err) {
+        // Cancelled the share picker, or permission denied.
+        if (!(err && err.name === 'NotAllowedError')) console.warn('[web-feedback] recording failed:', err);
+        toast(err && err.name === 'NotAllowedError' ? 'Recording cancelled' : 'Could not start recording');
+      }
+      recordBusy = false;
+      resume();
+      if (result && result.blob.size) {
+        const ext = result.mime.includes('mp4') ? 'mp4' : 'webm';
+        addAtt({ kind: 'video', name: `screen-recording-${draft.atts.length + 1}.${ext}`, blob: result.blob, durationMs: result.durationMs, transcript: result.transcript });
+      }
+    };
+
+    // ---- 📎 Attach / paste / drop ----
+    pop.querySelector('[data-t="attach"]').onclick = () => fileInput.click();
+    fileInput.addEventListener('change', () => { addFiles(fileInput.files); fileInput.value = ''; });
+    pop.addEventListener('paste', (e) => {
+      const files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length) { e.preventDefault(); addFiles(files); }
+    });
+    pop.addEventListener('dragover', (e) => { e.preventDefault(); pop.classList.add('wf-drop'); });
+    pop.addEventListener('dragleave', () => pop.classList.remove('wf-drop'));
+    pop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      pop.classList.remove('wf-drop');
+      addFiles(e.dataTransfer && e.dataTransfer.files);
+    });
+
+    const MEDIA_LABEL = { audio: 'voice note', video: 'screen recording', image: 'image', file: 'file' };
+
     async function submit() {
+      if (voice) await stopVoice();
       const text = textarea.value.trim();
-      if (!text) {
+      const hasDrawing = draft.shapes.length > 0;
+      if (!text && !draft.atts.length && !hasDrawing) {
+        say('Type, speak, draw or attach something');
         textarea.focus();
         return;
       }
+      const media = Array.from(new Set(draft.atts.map((a) => MEDIA_LABEL[a.kind] || a.kind)));
+      if (hasDrawing) media.push('drawing');
+
       submitBtn.disabled = true;
       submitBtn.textContent = 'Saving…';
-      const number = count + 1;
 
       // Hide the popover before capture so it isn't in the screenshot.
       pop.style.visibility = 'hidden';
-      const shot = await capture(pageX, pageY, number);
+      const shot = await capture(pageX, pageY, number, draft.shapes);
       pop.style.visibility = 'visible';
       if (shot.error) {
         console.warn('[web-feedback] screenshot capture failed:', shot.error);
+        // Don't lose the drawing just because the page capture failed.
+        if (hasDrawing) {
+          const blob = await drawingOnlyPng(draft.shapes);
+          if (blob) draft.atts.push({ kind: 'image', name: 'drawing.png', blob });
+        }
       }
 
+      let saved;
       try {
         const res = await api('/feedback', {
           method: 'POST',
@@ -1177,6 +2146,8 @@
             project: CONFIG.project,
             url: location.href,
             text,
+            media,
+            hasDrawing,
             selector,
             elementText,
             pageX,
@@ -1192,22 +2163,40 @@
           }),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        const saved = await res.json();
-        count = saved.number;
-        placeMarker({ id: saved.id, number: saved.number, text, x: pageX, y: pageY, status: 'open' });
-        refresh(); // re-sync the counts and the panel list with the new item
-        toast(
-          shot.error
-            ? `Feedback #${saved.number} saved (no screenshot — see console)`
-            : `Feedback #${saved.number} saved`
-        );
-        closePop();
+        saved = await res.json();
       } catch (err) {
         submitBtn.disabled = false;
         submitBtn.textContent = 'Retry';
         toast('Could not reach collector on ' + CONFIG.server);
         console.warn('[web-feedback] submit failed:', err);
+        return;
       }
+
+      // The row exists — now the files. A failed upload doesn't undo the note.
+      let failed = 0;
+      for (let i = 0; i < draft.atts.length; i++) {
+        const a = draft.atts[i];
+        const label = `Uploading ${i + 1}/${draft.atts.length}`;
+        submitBtn.textContent = label + '…';
+        try {
+          await uploadAttachment(saved.id, a, (p) => { submitBtn.textContent = `${label} · ${Math.round(p * 100)}%`; });
+        } catch (err) {
+          failed++;
+          console.warn('[web-feedback] attachment upload failed:', a.name, err);
+        }
+      }
+
+      count = saved.number;
+      placeMarker({ id: saved.id, number: saved.number, text: text || '(' + media.join(', ') + ')', x: pageX, y: pageY, status: 'open' });
+      refresh(); // re-sync the counts and the panel list with the new item
+      toast(
+        failed
+          ? `Feedback #${saved.number} saved, but ${failed} attachment(s) failed to upload`
+          : shot.error
+            ? `Feedback #${saved.number} saved (no screenshot — see console)`
+            : `Feedback #${saved.number} saved`
+      );
+      closePop();
     }
 
     submitBtn.onclick = submit;
@@ -1217,15 +2206,242 @@
     });
   }
 
+  // Fallback when the page capture fails: the drawing alone, viewport-sized,
+  // on white, so the annotation isn't lost.
+  function drawingOnlyPng(shapes) {
+    try {
+      const c = document.createElement('canvas');
+      c.width = window.innerWidth;
+      c.height = window.innerHeight;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      drawShapes(ctx, shapes, window.scrollX, window.scrollY);
+      return new Promise((r) => c.toBlob((b) => r(b), 'image/png'));
+    } catch { return Promise.resolve(null); }
+  }
+
+  // ---- walkthroughs ----------------------------------------------------------
+  // The recorder runs in its own tab. It is opened as a blank window from this
+  // page, so it has this page's origin: the app inside its frame is same-origin
+  // and first-party, which keeps logins (cookies, localStorage) working. The
+  // recorder's code is loaded from the collector into that window.
+  function openWalkthrough() {
+    const w = window.open('', '_blank');
+    if (!w) { toast('Allow pop-ups for this site to start a walkthrough'); return; }
+    try {
+      const d = w.document;
+      d.open();
+      d.write('<!DOCTYPE html><html><head><meta charset="utf-8">' +
+        '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+        '<title>Walkthrough · ' + escapeHtml(CONFIG.project) + '</title></head><body></body></html>');
+      d.close();
+      w.__WF_SHELL_CONFIG = {
+        server: CONFIG.server,
+        token: CONFIG.token,
+        project: CONFIG.project,
+        lang: CONFIG.lang,
+        startUrl: location.href,
+        widgetSrc: currentScript ? currentScript.src : CONFIG.server + '/feedback-widget.js',
+        maxSeconds: CONFIG.maxWalkthroughSeconds,
+      };
+      const sc = d.createElement('script');
+      sc.src = CONFIG.server + '/walkthrough-recorder.js';
+      sc.onerror = () => { try { d.body.textContent = 'Could not load the recorder from ' + CONFIG.server; } catch { /* closed */ } };
+      d.head.appendChild(sc);
+    } catch (err) {
+      console.warn('[web-feedback] could not open the walkthrough recorder:', err);
+      toast('Could not open the walkthrough recorder');
+    }
+  }
+
+  // The recorder tells the page that opened it when a walkthrough is saved.
+  window.addEventListener('message', (e) => {
+    if (e.origin === location.origin && e.data && e.data.wf === 'walkthrough-saved') refresh();
+  });
+
+  // --- child mode (this page is inside the recorder's frame) ---
+
+  function readyInShell() {
+    document.body.appendChild(liveLayer);
+    // The recorder looks this up on our window whenever it needs us, so a full
+    // page load inside its frame just means a fresh one.
+    window.__wfChild = { draw: shellDraw, showPins: renderLivePins };
+    try { shell.childReady(window.__wfChild); } catch { /* recorder gone */ }
+    shellNav();
+    // Pasting files anywhere (outside a text field) adds them to the walkthrough.
+    document.addEventListener('paste', (e) => {
+      const files = e.clipboardData && e.clipboardData.files;
+      if (!files || !files.length) return;
+      const t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA)$/.test(t.tagName))) return;
+      e.preventDefault();
+      shell.addFiles(Array.from(files));
+    }, true);
+  }
+
+  function shellNav() {
+    try { shell.nav(location.href, document.title); } catch { /* recorder gone */ }
+    renderLivePins();
+  }
+
+  function renderLivePins() {
+    liveLayer.replaceChildren();
+    let pins = [];
+    try { pins = shell.pinsFor(location.href) || []; } catch { /* recorder gone */ }
+    for (const p of pins) {
+      const m = document.createElement('div');
+      m.className = 'wf-marker wf-live-pin';
+      m.style.left = p.pageX + 'px';
+      m.style.top = p.pageY + 'px';
+      m.textContent = p.index;
+      m.title = 'Walkthrough pin ' + p.index;
+      liveLayer.appendChild(m);
+    }
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const m = /^data:([^;,]+);base64,(.*)$/s.exec(dataUrl || '');
+    if (!m) return null;
+    const bin = atob(m[2]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: m[1] });
+  }
+
+  // Shift+click while recording: no popup — log the spot, show a pin (it's in
+  // the video), then screenshot the page in the background.
+  async function shellPin(ev) {
+    const targetEl = ev.target;
+    const info = {
+      url: location.href,
+      selector: cssSelector(targetEl),
+      elementText: (targetEl.textContent || '').trim().slice(0, 120),
+      pageX: ev.pageX,
+      pageY: ev.pageY,
+      viewportX: ev.clientX,
+      viewportY: ev.clientY,
+      viewportW: window.innerWidth,
+      viewportH: window.innerHeight,
+      consoleLogs: consoleBuf.slice(),
+      networkLogs: networkBuf.slice(),
+    };
+    let pin = null;
+    try { pin = shell.pinStart(info); } catch { /* recorder gone */ }
+    if (!pin) return; // not recording — the recorder says so itself
+    renderLivePins();
+    const shot = await capture(info.pageX, info.pageY, pin.index, null);
+    try { shell.pinShot(pin.ref, shot.dataUrl ? dataUrlToBlob(shot.dataUrl) : null, shot.error); } catch { /* gone */ }
+  }
+
+  // ✏️ from the recorder's bar: draw on this page, then screenshot it with the
+  // drawing burned in.
+  async function shellDraw() {
+    if (drawBusy) return null;
+    const shapes = await openDrawMode([], null);
+    if (!shapes || !shapes.length) return null;
+    const de = document.documentElement;
+    const shot = await capture(0, 0, null, shapes);
+    return {
+      shapes: shapes.length,
+      url: location.href,
+      blob: shot.dataUrl ? dataUrlToBlob(shot.dataUrl) : null,
+      error: shot.error,
+      pageW: de.scrollWidth,
+    };
+  }
+
+  // --- viewing saved walkthroughs ---
+  // A webm from MediaRecorder has no duration in its header, so the browser
+  // can't seek it until it has read to the end. Jumping far ahead forces that.
+  function seekable(video, startSec) {
+    let fixed = false;
+    video.addEventListener('loadedmetadata', function once() {
+      video.removeEventListener('loadedmetadata', once);
+      if (Number.isFinite(video.duration)) { video.currentTime = startSec || 0; fixed = true; return; }
+      video.currentTime = 1e101;
+      video.addEventListener('timeupdate', function back() {
+        if (fixed) return;
+        fixed = true;
+        video.removeEventListener('timeupdate', back);
+        video.currentTime = startSec || 0;
+      });
+    });
+  }
+
+  function sessionVideo(sessionId) {
+    const wt = items.find((x) => x.id === sessionId);
+    const v = wt && (wt.attachments || []).find((a) => a.kind === 'video');
+    return { wt, v };
+  }
+
+  function walkthroughClipHtml(pin) {
+    if (!pin.session_id) return '';
+    const { wt, v } = sessionVideo(pin.session_id);
+    const at = fmtDur(pin.t_ms);
+    return `<div class="wf-medias"><div class="wf-media"><div class="wf-wt-from">🎬 From walkthrough${wt ? ' #' + wt.number : ''} at ${at}</div>${
+      v ? `<video controls preload="metadata" data-wf-start="${Math.max(0, (pin.t_ms || 0) - 2000)}" src="${escapeHtml(mediaUrl(v.path))}"></video>` : ''
+    }</div></div>`;
+  }
+
+  function openWalkthroughViewer(f) {
+    closePop();
+    const pins = items.filter((x) => x.session_id === f.id).sort((a, b) => (a.t_ms || 0) - (b.t_ms || 0));
+    const v = (f.attachments || []).find((a) => a.kind === 'video');
+    const pop = document.createElement('dialog');
+    pop.className = 'wf-pop wf-viewer';
+    pop.setAttribute('data-html2canvas-ignore', 'true');
+    pop.innerHTML = `
+      <header><span>🎬 Walkthrough #${f.number}</span><span style="cursor:pointer" data-wf-x>✕</span></header>
+      <div class="wf-body-pad">
+        ${v ? `<video controls preload="metadata" src="${escapeHtml(mediaUrl(v.path))}"></video>` : '<div class="wf-empty">No video was saved.</div>'}
+        <div class="wf-wt-pins">${pins.map((p) => `
+          <div class="wf-wt-pin${p.status === 'resolved' ? ' done' : ''}" data-t="${p.t_ms || 0}" data-id="${p.id}" data-url="${escapeHtml(p.url)}">
+            <b>${fmtDur(p.t_ms)}</b><span>#${p.number} — ${escapeHtml(p.text)}</span>
+          </div>`).join('') || '<div class="wf-empty">No pins — the whole recording is one note.</div>'}
+        </div>
+      </div>
+      <footer><span class="wf-status">${escapeHtml(f.text)}</span><span class="wf-spacer"></span>
+        <button class="wf-resolve" type="button">${f.status === 'resolved' ? 'Reopen' : 'Resolve all'}</button></footer>`;
+    showDialog(pop);
+    pop.style.left = Math.max(8, (window.innerWidth - pop.offsetWidth) / 2) + 'px';
+    pop.style.top = Math.max(8, (window.innerHeight - pop.offsetHeight) / 2) + 'px';
+    const video = pop.querySelector('video');
+    if (video) seekable(video, 0);
+    pop._cleanup = [() => { if (video) video.pause(); }];
+    pop.querySelector('[data-wf-x]').onclick = closePop;
+    pop.querySelectorAll('.wf-wt-pin').forEach((row) => {
+      row.addEventListener('click', () => {
+        if (video) { video.currentTime = Math.max(0, Number(row.dataset.t) / 1000 - 2); video.play().catch(() => {}); }
+      });
+      row.addEventListener('dblclick', () => { closePop(); goToItem(Number(row.dataset.id), row.dataset.url); });
+    });
+    pop.querySelector('.wf-resolve').onclick = async () => {
+      const resolve = f.status !== 'resolved';
+      try {
+        // Resolving every pin resolves the walkthrough too.
+        for (const p of pins) if ((p.status === 'resolved') !== resolve) await setStatus(p.id, resolve);
+        if (!pins.length || f.status === (resolve ? 'open' : 'resolved')) await setStatus(f.id, resolve);
+        toast(resolve ? 'Walkthrough resolved' : 'Walkthrough reopened');
+        closePop();
+      } catch (err) {
+        toast('Update failed — is the collector running?');
+        console.warn('[web-feedback] walkthrough status change failed:', err);
+      }
+    };
+  }
+
   // ---- interaction --------------------------------------------------------
   document.addEventListener(
     'click',
     (ev) => {
       if (!ev.shiftKey) return;
-      if (ev.target.closest('.wf-pop, .wf-badge, .wf-marker, .wf-panel')) return;
+      if (drawBusy || recordBusy) return;
+      if (ev.target.closest('.wf-pop, .wf-badge, .wf-marker, .wf-panel, .wf-draw, .wf-recbar, .wf-cam')) return;
       ev.preventDefault();
       ev.stopPropagation();
-      openComment(ev);
+      if (shell) shellPin(ev);
+      else openComment(ev);
     },
     true
   );
@@ -1234,7 +2450,7 @@
   const hint = document.createElement('div');
   hint.className = 'wf-hint';
   hint.setAttribute('data-html2canvas-ignore', 'true');
-  hint.textContent = 'Click anywhere to leave feedback';
+  hint.textContent = shell ? 'Click to drop a pin here' : 'Click anywhere to leave feedback';
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Shift' && document.body && !hint.parentNode) {
       document.body.appendChild(hint);
@@ -1249,7 +2465,9 @@
   });
 
   console.info(
-    `%c[web-feedback]%c active — Shift+click to leave feedback. Collector: ${CONFIG.server}`,
+    shell
+      ? `%c[web-feedback]%c inside a walkthrough recorder — Shift+click drops a pin.`
+      : `%c[web-feedback]%c active — Shift+click to leave feedback (type, speak, draw, record or attach), ⏺ on the badge for a walkthrough. Collector: ${CONFIG.server}`,
     'background:#4338ca;color:#fff;padding:1px 5px;border-radius:3px',
     'color:inherit'
   );

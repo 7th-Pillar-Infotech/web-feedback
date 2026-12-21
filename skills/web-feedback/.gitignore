@@ -16,6 +16,9 @@ server/feedback.db-wal
 # Saved screenshots of real pages under review (may be private/sensitive).
 server/screenshots/
 
+# Voice notes, screen recordings and uploaded files (may be private/sensitive).
+server/attachments/
+
 # Collector log.
 server/collector.log
 

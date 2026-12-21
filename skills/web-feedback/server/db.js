@@ -22,7 +22,14 @@ const SHOTS_DIR = process.env.FEEDBACK_DIR
   ? path.resolve(process.env.FEEDBACK_DIR)
   : path.join(__dirname, 'screenshots');
 
+// Voice clips, screen recordings and uploaded files. Sits beside the
+// screenshots unless FEEDBACK_ATTACH_DIR says otherwise.
+const ATTACH_DIR = process.env.FEEDBACK_ATTACH_DIR
+  ? path.resolve(process.env.FEEDBACK_ATTACH_DIR)
+  : path.join(path.dirname(SHOTS_DIR), 'attachments');
+
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
+fs.mkdirSync(ATTACH_DIR, { recursive: true });
 
 const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
@@ -59,9 +66,52 @@ const LATER_COLUMNS = {
   capture_error: 'TEXT', // why the screenshot failed (null when it succeeded)
   console_logs: 'TEXT',  // JSON array of recent console entries at submit time
   network_logs: 'TEXT',  // JSON array of recent network requests at submit time
+  has_drawing: 'INTEGER', // 1 when the user drew on the page (burned into the screenshot)
+  // Walkthroughs (one continuous recording with pins dropped along the way):
+  kind: 'TEXT',           // null/'note' = ordinary feedback, 'walkthrough' = the recording itself
+  session_id: 'INTEGER',  // on a pin: the id of the walkthrough it came from
+  t_ms: 'INTEGER',        // on a pin: where in the walkthrough video it starts
+  t_end_ms: 'INTEGER',    // on a pin: where its part of the video ends
+  timeline: 'TEXT',       // on a walkthrough: JSON { durationMs, transcript[], events[] }
 };
 for (const [name, type] of Object.entries(LATER_COLUMNS)) {
   if (!existingCols.has(name)) db.exec(`ALTER TABLE feedback ADD COLUMN ${name} ${type}`);
+}
+
+// Media attached to a feedback item: voice notes, screen recordings, uploaded
+// images/files. One row per file; the bytes live in ATTACH_DIR (or R2 on the
+// Cloudflare Worker), `path` is the served path ("attachments/<file>").
+db.exec(`
+  CREATE TABLE IF NOT EXISTS attachments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    feedback_id  INTEGER NOT NULL,
+    kind         TEXT    NOT NULL,   -- 'audio' | 'video' | 'image' | 'file'
+    name         TEXT,               -- original / generated filename
+    mime         TEXT,
+    size         INTEGER,
+    path         TEXT    NOT NULL,   -- "attachments/<file>"
+    transcript   TEXT,               -- live speech transcript (audio/video)
+    duration_ms  INTEGER,
+    created_at   TEXT    NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_attachments_feedback ON attachments (feedback_id);
+`);
+// t_ms: when in a walkthrough the file was added (null for ordinary notes).
+if (!db.prepare('PRAGMA table_info(attachments)').all().some((c) => c.name === 't_ms')) {
+  db.exec('ALTER TABLE attachments ADD COLUMN t_ms INTEGER');
+}
+db.exec('CREATE INDEX IF NOT EXISTS idx_feedback_session ON feedback (session_id)');
+
+// Attach each row's attachments as row.attachments (one query for the lot).
+function withAttachments(rows) {
+  const list = Array.isArray(rows) ? rows : [rows];
+  const ids = list.filter(Boolean).map((r) => r.id);
+  if (!ids.length) return rows;
+  const all = db
+    .prepare(`SELECT * FROM attachments WHERE feedback_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`)
+    .all(...ids);
+  for (const r of list) if (r) r.attachments = all.filter((a) => a.feedback_id === r.id);
+  return rows;
 }
 
 function nextNumber(project) {
@@ -71,4 +121,62 @@ function nextNumber(project) {
   return row.n + 1;
 }
 
-module.exports = { db, DB_PATH, SHOTS_DIR, nextNumber };
+// ---- status + delete, shared by the HTTP server and the CLI -----------------
+// A walkthrough's pins are separate items; the walkthrough resolves itself once
+// every pin is resolved, and reopens when any pin is reopened.
+function setStatus(id, resolve, note) {
+  const now = new Date().toISOString();
+  if (resolve) {
+    db.prepare("UPDATE feedback SET status='resolved', resolved_at=?, resolution_note=? WHERE id=?")
+      .run(now, note || null, id);
+  } else {
+    db.prepare("UPDATE feedback SET status='open', resolved_at=NULL, resolution_note=NULL WHERE id=?").run(id);
+  }
+  const row = db.prepare('SELECT session_id FROM feedback WHERE id = ?').get(id);
+  if (row && row.session_id) {
+    const open = db.prepare("SELECT COUNT(*) AS c FROM feedback WHERE session_id = ? AND status = 'open'")
+      .get(row.session_id).c;
+    if (resolve && !open) {
+      db.prepare("UPDATE feedback SET status='resolved', resolved_at=?, resolution_note=? WHERE id=? AND status='open'")
+        .run(now, 'All pins resolved', row.session_id);
+    } else if (!resolve) {
+      db.prepare("UPDATE feedback SET status='open', resolved_at=NULL, resolution_note=NULL WHERE id=?")
+        .run(row.session_id);
+    }
+  }
+}
+
+// Delete an item (a walkthrough takes its pins with it). Files are removed only
+// when no remaining attachment row points at them — a walkthrough and its pins
+// share the same uploaded files.
+function deleteItem(id) {
+  const ids = [id, ...db.prepare('SELECT id FROM feedback WHERE session_id = ?').all(id).map((r) => r.id)];
+  const ph = ids.map(() => '?').join(',');
+  const shots = db.prepare(`SELECT screenshot FROM feedback WHERE id IN (${ph})`).all(...ids)
+    .map((r) => r.screenshot).filter(Boolean);
+  const paths = db.prepare(`SELECT DISTINCT path FROM attachments WHERE feedback_id IN (${ph})`).all(...ids)
+    .map((r) => r.path);
+  db.prepare(`DELETE FROM attachments WHERE feedback_id IN (${ph})`).run(...ids);
+  db.prepare(`DELETE FROM feedback WHERE id IN (${ph})`).run(...ids);
+  for (const p of new Set([...shots, ...paths])) {
+    const stillUsed =
+      db.prepare('SELECT 1 FROM attachments WHERE path = ? LIMIT 1').get(p) ||
+      db.prepare('SELECT 1 FROM feedback WHERE screenshot = ? LIMIT 1').get(p);
+    if (stillUsed) continue;
+    const dir = p.startsWith('attachments/') ? ATTACH_DIR : SHOTS_DIR;
+    try { fs.unlinkSync(path.join(dir, path.basename(p))); } catch { /* already gone */ }
+  }
+  return ids;
+}
+
+// Where a stored path lives on disk. Screenshots normally sit in SHOTS_DIR, but
+// walkthrough pin screenshots are uploaded files ("attachments/…").
+function filePath(rel) {
+  if (!rel) return null;
+  const dir = String(rel).startsWith('attachments/') ? ATTACH_DIR : SHOTS_DIR;
+  return path.join(dir, path.basename(rel));
+}
+
+module.exports = {
+  db, DB_PATH, SHOTS_DIR, ATTACH_DIR, nextNumber, withAttachments, setStatus, deleteItem, filePath,
+};

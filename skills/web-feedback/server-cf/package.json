@@ -10,7 +10,11 @@
     "predeploy": "node build.mjs",
     "deploy": "wrangler deploy",
     "migrate": "wrangler d1 execute web-feedback --remote --file=./migrations/0001_schema.sql",
-    "migrate:local": "wrangler d1 execute web-feedback --local --file=./migrations/0001_schema.sql"
+    "migrate:local": "wrangler d1 execute web-feedback --local --file=./migrations/0001_schema.sql",
+    "migrate:2": "wrangler d1 execute web-feedback --remote --file=./migrations/0002_attachments.sql",
+    "migrate:2:local": "wrangler d1 execute web-feedback --local --file=./migrations/0002_attachments.sql",
+    "migrate:3": "wrangler d1 execute web-feedback --remote --file=./migrations/0003_walkthroughs.sql",
+    "migrate:3:local": "wrangler d1 execute web-feedback --local --file=./migrations/0003_walkthroughs.sql"
   },
   "devDependencies": {
     "wrangler": "^4"
