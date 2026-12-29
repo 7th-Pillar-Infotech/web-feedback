@@ -15,7 +15,7 @@ click it, and Claude has the pixel-accurate context to fix it.
 
 ## Highlights
 
-- **Shift+click anywhere** → comment box → annotated screenshot + pin.
+- **Shift+click anywhere** (disabled buttons and fields too) → comment box → annotated screenshot + pin.
 - **Speak, draw, record, attach** — dictate instead of typing (live transcript, audio kept), draw on the page (pen/arrow/box/text, burned into the screenshot), record screen + webcam, or attach/paste/drop files.
 - **Walkthroughs** — ⏺ records one continuous screen + mic + webcam session while you use the app; Shift+click drops pins, draw and attach as you go. Everything is timestamped against the video, and each pin becomes its own feedback item with its slice of transcript, screenshot, files and video frames.
 - **Modern-CSS-proof screenshots** — captures with [snapdom](https://github.com/zumerlab/snapdom), which renders through the browser, so `oklch()` / Tailwind v4 colors just work (html2canvas throws on these).
@@ -26,10 +26,12 @@ click it, and Claude has the pixel-accurate context to fix it.
 
 ## Requirements
 
-- [Claude Code](https://docs.claude.com/en/docs/claude-code)
+- [Claude Code](https://docs.claude.com/en/docs/claude-code), or [Codex CLI](https://learn.chatgpt.com/codex/plugins) (see [Codex](#codex))
 - **Node.js 18+** (the local collector uses `better-sqlite3`)
 
 ## Install
+
+### Claude Code
 
 ```bash
 # add this marketplace, then install the plugin
@@ -39,6 +41,38 @@ claude plugin install web-feedback@seventh-pillar
 
 That's it. The first time the skill runs it installs its own dependencies and starts a
 local collector on `http://localhost:4765`.
+
+### Codex
+
+The same repo works as a Codex plugin marketplace:
+
+```bash
+codex plugin marketplace add 7th-Pillar-Infotech/web-feedback
+codex plugin add web-feedback@seventh-pillar
+```
+
+Start a new Codex session and say *"add web-feedback to this app"* or *"work on the
+feedback"*. To update later, run `codex plugin marketplace upgrade seventh-pillar`.
+
+**Sandbox.** In Codex's default `workspace-write` sandbox the skill can read feedback,
+but it can't install its dependencies, start the collector, or mark items resolved.
+Either approve those commands when Codex asks, or allow them in `~/.codex/config.toml`:
+
+```toml
+[sandbox_workspace_write]
+network_access = true
+writable_roots = ["/Users/you/.codex/plugins/cache/seventh-pillar", "/Users/you/.npm"]
+```
+
+Use your own absolute paths (`~/.npm` is only needed for the first-run install).
+`network_access` applies to every command Codex runs in that sandbox, not only this plugin.
+
+### ChatGPT
+
+The skill needs a machine where it can run Node, reach `localhost:4765`, and edit your
+code. ChatGPT in the browser or on your phone can't do that for your local project, so
+use Claude Code or Codex there. OpenAI's docs say the ChatGPT **desktop app** can load plugin
+marketplaces in its Codex mode, but we haven't tested this plugin in it.
 
 ## Usage
 

@@ -2432,16 +2432,50 @@
   }
 
   // ---- interaction --------------------------------------------------------
+  const WF_UI = '.wf-pop, .wf-badge, .wf-marker, .wf-panel, .wf-draw, .wf-recbar, .wf-cam';
+
+  function leaveFeedback(ev) {
+    if (drawBusy || recordBusy) return;
+    if (ev.target.closest(WF_UI)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (shell) shellPin(ev);
+    else openComment(ev);
+  }
+
+  // Browsers never fire `click` on a disabled button/input/select/textarea (or
+  // anything inside one), only pointer events. So a Shift+click there is taken
+  // from pointerdown + pointerup on the same control.
+  function disabledControl(el) {
+    const c = el && el.closest && el.closest('button, input, select, textarea');
+    return c && c.matches(':disabled') ? c : null;
+  }
+  let disabledDown = null;
+  let disabledUp = null;
+  document.addEventListener('pointerdown', (ev) => {
+    disabledDown = ev.shiftKey && ev.isPrimary && ev.button === 0 ? disabledControl(ev.target) : null;
+  }, true);
+  document.addEventListener('pointerup', (ev) => {
+    const down = disabledDown;
+    disabledDown = null;
+    if (!down || !ev.shiftKey || disabledControl(ev.target) !== down) return;
+    disabledUp = { x: ev.clientX, y: ev.clientY, at: ev.timeStamp };
+    leaveFeedback(ev);
+  }, true);
+
   document.addEventListener(
     'click',
     (ev) => {
+      // Should a browser send the click after all, don't count it twice.
+      const up = disabledUp;
+      disabledUp = null;
       if (!ev.shiftKey) return;
-      if (drawBusy || recordBusy) return;
-      if (ev.target.closest('.wf-pop, .wf-badge, .wf-marker, .wf-panel, .wf-draw, .wf-recbar, .wf-cam')) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      if (shell) shellPin(ev);
-      else openComment(ev);
+      if (up && ev.timeStamp - up.at < 500 && Math.abs(ev.clientX - up.x) < 2 && Math.abs(ev.clientY - up.y) < 2) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+      leaveFeedback(ev);
     },
     true
   );
