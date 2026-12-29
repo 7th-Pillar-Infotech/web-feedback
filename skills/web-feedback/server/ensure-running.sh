@@ -16,6 +16,23 @@ PORT="${PORT:-4765}"
 LOG="$DIR/collector.log"
 cd "$DIR"
 
+# A collector left running by an older version of this plugin would keep writing
+# to its old folder. Stop it so this version takes over (and copies its data).
+VERSIONS="$(cd "$DIR/../../../.." && pwd)"
+if [ "$(basename "$VERSIONS")" = "web-feedback" ] && command -v lsof >/dev/null 2>&1; then
+  OLD_PID="$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -1 || true)"
+  if [ -n "$OLD_PID" ]; then
+    OLD_DIR="$(lsof -a -p "$OLD_PID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)"
+    case "$OLD_DIR" in
+      "$DIR") ;;
+      "$VERSIONS"/*/skills/web-feedback/server*)
+        echo "stopping the collector from an older plugin version..."
+        kill "$OLD_PID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 0.3; done ;;
+    esac
+  fi
+fi
+
 # Already healthy? Nothing to do.
 if curl -sf "http://localhost:${PORT}/health" >/dev/null 2>&1; then
   echo "collector already running on http://localhost:${PORT}"

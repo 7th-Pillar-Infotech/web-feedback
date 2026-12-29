@@ -4,23 +4,29 @@
  * Shared SQLite access for the web-feedback collector.
  * Used by both feedback-server.js (HTTP) and feedback-cli.js (Claude's CLI).
  *
- * The DB file and screenshot directory can be relocated with env vars so a
- * project can keep feedback local to itself instead of the global default:
- *   FEEDBACK_DB   absolute path to the .db file   (default: ./feedback.db)
- *   FEEDBACK_DIR  directory for saved screenshots (default: ./screenshots)
+ * Data lives in ~/.web-feedback, outside the plugin folder, because plugin
+ * updates replace that folder. Relocate it with env vars:
+ *   FEEDBACK_HOME directory for everything        (default: ~/.web-feedback)
+ *   FEEDBACK_DB   absolute path to the .db file   (default: <home>/feedback.db)
+ *   FEEDBACK_DIR  directory for saved screenshots (default: <home>/screenshots)
  */
 
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const Database = require('better-sqlite3');
 
+const HOME = process.env.FEEDBACK_HOME
+  ? path.resolve(process.env.FEEDBACK_HOME)
+  : path.join(os.homedir(), '.web-feedback');
+
 const DB_PATH = process.env.FEEDBACK_DB
   ? path.resolve(process.env.FEEDBACK_DB)
-  : path.join(__dirname, 'feedback.db');
+  : path.join(HOME, 'feedback.db');
 
 const SHOTS_DIR = process.env.FEEDBACK_DIR
   ? path.resolve(process.env.FEEDBACK_DIR)
-  : path.join(__dirname, 'screenshots');
+  : path.join(HOME, 'screenshots');
 
 // Voice clips, screen recordings and uploaded files. Sits beside the
 // screenshots unless FEEDBACK_ATTACH_DIR says otherwise.
@@ -28,6 +34,39 @@ const ATTACH_DIR = process.env.FEEDBACK_ATTACH_DIR
   ? path.resolve(process.env.FEEDBACK_ATTACH_DIR)
   : path.join(path.dirname(SHOTS_DIR), 'attachments');
 
+// Versions 1.1.0 to 1.3.1 kept data in the plugin's own server/ folder. On first
+// run, copy it from here or from the most recently used sibling version. The old
+// files are left alone, and the DB goes last so a failed copy is retried.
+function importOldData() {
+  if (process.env.FEEDBACK_DB || process.env.FEEDBACK_DIR || process.env.FEEDBACK_ATTACH_DIR) return;
+  if (fs.existsSync(DB_PATH)) return;
+  const dirs = [__dirname];
+  const tail = path.join('skills', 'web-feedback', 'server');
+  if (__dirname.endsWith(path.sep + tail)) {
+    const versions = path.resolve(__dirname, '..', '..', '..', '..');
+    if (path.basename(versions) === 'web-feedback') {
+      for (const v of fs.readdirSync(versions)) dirs.push(path.join(versions, v, tail));
+    }
+  }
+  const usedAt = (d) => Math.max(...['feedback.db', 'feedback.db-wal'].map((f) => {
+    try { return fs.statSync(path.join(d, f)).mtimeMs; } catch { return 0; }
+  }));
+  const from = dirs.filter((d) => fs.existsSync(path.join(d, 'feedback.db')))
+    .sort((a, b) => usedAt(b) - usedAt(a))[0];
+  if (!from) return;
+  for (const d of ['screenshots', 'attachments']) {
+    const src = path.join(from, d);
+    if (fs.existsSync(src)) fs.cpSync(src, path.join(HOME, d), { recursive: true });
+  }
+  const tmp = `${DB_PATH}.import-${process.pid}`;
+  const old = new Database(from + path.sep + 'feedback.db');
+  try { old.prepare('VACUUM INTO ?').run(tmp); } finally { old.close(); }
+  fs.renameSync(tmp, DB_PATH);
+  process.stderr.write(`[web-feedback] copied existing feedback from ${from} to ${HOME}\n`);
+}
+
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+importOldData();
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
 fs.mkdirSync(ATTACH_DIR, { recursive: true });
 

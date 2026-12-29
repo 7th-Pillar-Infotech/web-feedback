@@ -256,12 +256,12 @@ bash "$SKILL_DIR/server/ensure-running.sh"
 
 That is the only startup step — do not start `feedback-server.js` by hand. The
 collector listens on `http://localhost:4765`, serves the widget at
-`/feedback-widget.js`, stores screenshots under `server/screenshots/`, and logs to
+`/feedback-widget.js`, stores its database, screenshots and attachments under `~/.web-feedback/` (so plugin updates don't touch them), and logs to
 `server/collector.log`. Override the port with `PORT=... bash …/ensure-running.sh`.
 
 Env vars the collector understands: `PORT`, `HOST` (bind address — `127.0.0.1` to
 keep it off the network), `FEEDBACK_TOKEN` (require a shared secret on every data
-route), `FEEDBACK_DB`, `FEEDBACK_DIR`, `FEEDBACK_ATTACH_DIR` (voice/video/files; defaults to `attachments/` beside the screenshots), `FEEDBACK_MAX_ATTACHMENT_MB` (default 200).
+route), `FEEDBACK_HOME` (where all data lives, default `~/.web-feedback`), `FEEDBACK_DB`, `FEEDBACK_DIR`, `FEEDBACK_ATTACH_DIR` (voice/video/files; defaults to `attachments/` beside the screenshots), `FEEDBACK_MAX_ATTACHMENT_MB` (default 200).
 
 **If the project uses a hosted collector, skip this** — nothing to start locally.
 Point the CLI at it instead:
