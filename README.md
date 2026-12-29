@@ -53,6 +53,7 @@ codex plugin add web-feedback@seventh-pillar
 
 Start a new Codex session and say *"add web-feedback to this app"* or *"work on the
 feedback"*. To update later, run `codex plugin marketplace upgrade seventh-pillar`.
+This deletes the old version's folder, so read [Where data lives](#where-data-lives) first.
 
 **Sandbox.** In Codex's default `workspace-write` sandbox the skill can read feedback,
 but it can't install its dependencies, start the collector, or mark items resolved.
@@ -97,9 +98,17 @@ The widget is **never** included in production builds — gate it behind a
 
 ## Where data lives
 
-Feedback, screenshots, and the log are stored in a persistent per-user directory —
-`~/.web-feedback/` by default — so they survive plugin updates. Override with
-`FEEDBACK_HOME`, or `FEEDBACK_DB` / `FEEDBACK_DIR` individually.
+By default the database, screenshots and attachments sit in the plugin's own `server/`
+folder. **Plugin updates replace that folder, so feedback you haven't moved is lost.** To
+keep it across updates, set these in your shell profile before starting the collector:
+
+```bash
+export FEEDBACK_DB="$HOME/.web-feedback/feedback.db"
+export FEEDBACK_DIR="$HOME/.web-feedback/screenshots"
+```
+
+Attachments are saved beside the screenshots folder. In Codex, add `~/.web-feedback`
+(as an absolute path) to `writable_roots` too.
 
 ## License
 
